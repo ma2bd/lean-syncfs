@@ -1,0 +1,135 @@
+module
+
+public import SyncFs.Types
+
+public section
+
+namespace SyncFs
+
+namespace SyncFile
+
+/--
+Open (creating if absent) in `O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC` mode.
+
+The `mode` permission bits default to `0o644` (subject to the process `umask`).
+If the file is newly created and the directory entry itself must survive a crash,
+call `SyncFs.syncDir` on its parent directory once after creation.
+-/
+@[extern "syncfs_open_append"]
+opaque openAppend (path : @& System.FilePath) (mode : UInt32 := 0o644) : IO SyncFile
+
+/--
+Open (creating or truncating) in `O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC` mode.
+
+The `mode` permission bits default to `0o644` (subject to the process `umask`).
+-/
+@[extern "syncfs_open_create_trunc"]
+opaque openCreateTrunc (path : @& System.FilePath) (mode : UInt32 := 0o644) : IO SyncFile
+
+/--
+Open (creating if absent, without truncating) in `O_RDWR | O_CREAT | O_CLOEXEC` mode.
+
+The `mode` permission bits default to `0o644` (subject to the process `umask`).
+-/
+@[extern "syncfs_open_read_write"]
+opaque openReadWrite (path : @& System.FilePath) (mode : UInt32 := 0o644) : IO SyncFile
+
+/--
+Write all bytes from `data` to `f`, retrying `EINTR` and partial `write(2)` calls
+until every byte has been written. `data` is borrowed (`@&`) with zero copying.
+-/
+@[extern "syncfs_write_all"]
+opaque writeAll (f : @& SyncFile) (data : @& ByteArray) : IO Unit
+
+/--
+Write all byte chunks via vectored `writev(2)` without concatenating `ByteArray`s.
+
+Handles empty arrays, empty chunks, partial `writev(2)` returns, `EINTR`, and chunk
+counts exceeding `IOV_MAX`. `chunks` is borrowed (`@&`) with zero copying.
+-/
+@[extern "syncfs_writev_all"]
+opaque writevAll (f : @& SyncFile) (chunks : @& Array ByteArray) : IO Unit
+
+/--
+Flush file data (and size metadata required to retrieve it) to durable storage.
+
+Uses `fdatasync(2)` on Linux and `F_FULLFSYNC` (with `fsync(2)` fallback on
+`ENOTSUP`/`EINVAL`/`ENOTTY`) on macOS when `mode` is `.full` (default).
+-/
+@[extern "syncfs_sync_data"]
+opaque syncData (f : @& SyncFile) (mode : SyncMode := .full) : IO Unit
+
+/--
+Flush file data and all metadata to durable storage.
+
+Uses `fsync(2)` on Linux and `F_FULLFSYNC` (with `fsync(2)` fallback on
+`ENOTSUP`/`EINVAL`/`ENOTTY`) on macOS when `mode` is `.full` (default).
+-/
+@[extern "syncfs_sync_all"]
+opaque syncAll (f : @& SyncFile) (mode : SyncMode := .full) : IO Unit
+
+/--
+Write all bytes from `data` and flush data to durable storage (WAL commit hot path).
+Equivalent to `writeAll` followed by `syncData`, executed in a single FFI call.
+-/
+@[extern "syncfs_write_all_and_sync"]
+opaque writeAllAndSync (f : @& SyncFile) (data : @& ByteArray) (mode : SyncMode := .full) : IO Unit
+
+/--
+Write all byte chunks via `writev(2)` and flush data to durable storage
+(batched WAL commit hot path). Equivalent to `writevAll` followed by `syncData`,
+executed in a single FFI call without concatenating `ByteArray`s.
+-/
+@[extern "syncfs_writev_all_and_sync"]
+opaque writevAllAndSync (f : @& SyncFile) (chunks : @& Array ByteArray) (mode : SyncMode := .full) : IO Unit
+
+/--
+Read up to `len` bytes starting at `offset` via `pread(2)` without modifying the
+file offset. Returns fewer than `len` bytes only when EOF is reached.
+-/
+@[extern "syncfs_pread"]
+opaque pread (f : @& SyncFile) (offset : UInt64) (len : USize) : IO ByteArray
+
+/--
+Write all bytes from `data` starting at `offset` via `pwrite(2)` without modifying
+the file offset, retrying `EINTR` and partial writes. `data` is borrowed (`@&`).
+-/
+@[extern "syncfs_pwrite_all"]
+opaque pwriteAll (f : @& SyncFile) (offset : UInt64) (data : @& ByteArray) : IO Unit
+
+/--
+Return the current byte size of the file via `fstat(2)`.
+-/
+@[extern "syncfs_size"]
+opaque size (f : @& SyncFile) : IO UInt64
+
+/--
+Truncate or extend the file to `len` bytes via `ftruncate(2)`.
+-/
+@[extern "syncfs_truncate"]
+opaque truncate (f : @& SyncFile) (len : UInt64) : IO Unit
+
+/--
+Explicitly close the underlying POSIX file descriptor.
+
+Closing an already-closed `SyncFile` is an idempotent no-op. Any other operation on a
+closed `SyncFile` returns a clean `IO.Error` (`EBADF`). Does not retry `close(2)` on
+`EINTR`, and surfaces delayed writeback errors (e.g. `EIO`, `ENOSPC`) from `close(2)`.
+-/
+@[extern "syncfs_close"]
+opaque close (f : @& SyncFile) : IO Unit
+
+/--
+Scoped helper that opens `path` with `openAppend` and ensures `close` runs even if `k`
+throws an exception.
+-/
+def withAppend (path : System.FilePath) (k : SyncFile → IO α) : IO α := do
+  let f ← openAppend path
+  try
+    k f
+  finally
+    f.close
+
+end SyncFile
+
+end SyncFs

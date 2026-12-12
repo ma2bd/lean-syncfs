@@ -1,0 +1,10 @@
+/.lake
+*.olean
+*.ilean
+*.c
+!c/syncfs.c
+*.o
+*.a
+*.so
+*.dylib
+.DS_Store

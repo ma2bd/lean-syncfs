@@ -1,0 +1,147 @@
+# `lean-syncfs`
+
+Minimal, crash-safe POSIX file, WAL, and directory durability for **Lean 4.36.0**.
+
+Lean 4's `Init.System.IO` exposes `IO.FS.Handle.flush` (`fflush(3)` to the OS page cache), not storage durability barriers (`fdatasync(2)`, macOS `F_FULLFSYNC`, or directory `fsync(2)`). `lean-syncfs` fills that exact gap with:
+
+- **Zero Lean dependencies** beyond `Init` (no `Lean.*`, no `Std`, no `Mathlib`).
+- **Zero external C library dependencies** — pure POSIX C11 (`c/syncfs.c`) + `<lean/lean.h>`, compiled and statically archived automatically by Lake via `extern_lib`.
+- **ABI-safe opaque handle** (`SyncFile`) backed by a dedicated `lean_external_class` owning a raw POSIX `int fd` (never casting or inspecting Lean's internal `IO.FS.Handle`).
+- **Zero-copy borrowed FFI** (`@& ByteArray`, `@& Array ByteArray`, `@& System.FilePath`) compatible with Lean 4.36 linear `ByteArray`s (`LEAN_ABORT_ON_NONLINEAR=1`), plus vectored `writev(2)` batching without concatenating chunks.
+- **Compatible with both Lean 4.36 `module` and non-`module` consumers.**
+
+---
+
+## Platform Durability Semantics (Linux vs macOS)
+
+| Operation | `SyncMode` | Linux | macOS (`__APPLE__`) |
+|---|---|---|---|
+| `SyncFile.syncData` / `writeAllAndSync` / `writevAllAndSync` | `.full` (default) | `fdatasync(2)` | `fcntl(fd, F_FULLFSYNC)` (fallback to `fsync(2)` **only** on `ENOTSUP`, `EINVAL`, `ENOTTY`) |
+| `SyncFile.syncAll` / `syncFile` | `.full` (default) | `fsync(2)` | `fcntl(fd, F_FULLFSYNC)` (same fallback) |
+| `syncDir` | `.full` (default) | `open(..., O_RDONLY \| O_DIRECTORY \| O_CLOEXEC)` → `fsync(2)` → `close(2)` | `open(..., O_RDONLY \| O_DIRECTORY \| O_CLOEXEC)` → `fcntl(fd, F_FULLFSYNC)` (same fallback) → `close(2)` |
+| Any sync | `.barrier` | `fdatasync(2)` (`syncData`) / `fsync(2)` (`syncAll`, `syncFile`, `syncDir`) | `fcntl(fd, F_BARRIERFSYNC)` if defined (same fallback to `fsync(2)`), else `fsync(2)` |
+| Any sync | `.none` | No-op (benchmarks / ephemeral tests only) | No-op (benchmarks / ephemeral tests only) |
+
+### Why macOS uses `F_FULLFSYNC` by default
+
+On macOS (APFS / NVMe), `fsync(2)` only flushes data to the drive's volatile write cache and does **not** guarantee survival across sudden power loss. `F_FULLFSYNC` issues a full drive cache flush. Fallback to `fsync(2)` occurs **only** when the underlying mount does not support `F_FULLFSYNC` (`ENOTSUP`, `EINVAL`, `ENOTTY`, e.g., virtual/tmpfs/NFS filesystems).
+
+### Crash-Safe Atomic Replacement (`atomicWriteFile` / `atomicWriteFilev`)
+
+1. Creates a unique temporary file `.syncfs.<pid>.<counter>.tmp` in the **same parent directory** as `target` using `O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC` (mode `0644`, subject to `umask`), retrying on `EEXIST`.
+2. Writes all bytes (`writeAll` or vectored `writevAll`, retrying `EINTR` and partial writes and chunking batches safely below `IOV_MAX` and 2 GiB).
+3. Calls `syncAll` on the temporary file descriptor.
+4. Explicitly `close(2)`s the temporary file descriptor and checks the return value (surfacing delayed writeback errors such as `EIO` / `ENOSPC`).
+5. Atomically `rename(2)`s the temporary file over `target`.
+6. Calls `syncDir` on `target`'s parent directory so the directory entry update is durable.
+7. On any error before `rename(2)` succeeds, closes the descriptor (if open) and `unlink(2)`s the temporary file while preserving the original `errno`.
+
+---
+
+## Known Caveats
+
+1. **New WAL files require a one-time `syncDir`:**
+   `SyncFile.openAppend` / `openCreateTrunc` / `openReadWrite` create a file if absent, but do not automatically sync the parent directory. For a brand-new WAL segment whose directory entry must survive a crash immediately, call `SyncFs.syncDir (path.parent.getD ".")` once after creating the file.
+2. **Single-owner handle:**
+   `SyncFile` is not internally mutex-locked (matching thread-per-core WAL usage). Do not issue concurrent operations on the same `SyncFile` handle from multiple threads without external synchronization.
+3. **Explicit `close` recommended on write paths:**
+   Although `SyncFile` closes its descriptor automatically in its GC finalizer if forgotten, finalizers cannot surface delayed writeback errors from `close(2)`. Prefer `SyncFile.close` or `SyncFile.withAppend` on durable write paths.
+4. **No `EINTR` retry on `close(2)`:**
+   Following POSIX/Linux semantics, `close(2)` is never retried on `EINTR` (retrying can close an unrelated descriptor reused by another thread). Explicit `SyncFile.close` marks the handle closed before calling `close(2)` and reports any `close(2)` error cleanly; subsequent `close` calls are idempotent no-ops and any other use-after-close returns `EBADF`.
+5. **POSIX-only (Linux and macOS):**
+   Windows is not targeted.
+
+---
+
+## Quick Usage
+
+### WAL append hot path
+
+```lean
+import SyncFs
+
+open SyncFs
+
+def appendWalBatch (walPath : System.FilePath) (records : Array ByteArray) : IO Unit := do
+  let f ← SyncFile.openAppend walPath
+  -- Persist directory entry once after initial file creation:
+  syncDir (walPath.parent.getD ".")
+  try
+    -- Zero-copy vectored writev(2) + fdatasync / F_FULLFSYNC:
+    f.writevAllAndSync records
+  finally
+    f.close
+```
+
+### Crash-safe atomic config / snapshot replacement
+
+```lean
+import SyncFs
+
+def saveSnapshot (path : System.FilePath) (header body : ByteArray) : IO Unit :=
+  SyncFs.atomicWriteFilev path #[header, body]
+```
+
+---
+
+## Importing in Downstream Repos
+
+`lean-syncfs` compiles and links `libsyncfs.a` automatically via Lake's `extern_lib` mechanism.
+
+### `lakefile.toml`
+
+Path dependency (local sibling checkout):
+
+```toml
+[[require]]
+name = "lean-syncfs"
+path = "../lean-syncfs"
+```
+
+Git dependency:
+
+```toml
+[[require]]
+name = "lean-syncfs"
+git = "https://github.com/ma2bd/lean-syncfs"
+rev = "main"
+```
+
+### `lakefile.lean`
+
+Path dependency:
+
+```lean
+require «lean-syncfs» from "../lean-syncfs"
+```
+
+Git dependency:
+
+```lean
+require «lean-syncfs» from git
+  "https://github.com/ma2bd/lean-syncfs" @ "main"
+```
+
+Then import `SyncFs` in either a Lean 4.36 `module` (`public import SyncFs` / `import SyncFs`) or a non-`module` Lean file (`import SyncFs`).
+
+---
+
+## Building & Testing
+
+```sh
+lake build
+lake test
+LEAN_ABORT_ON_NONLINEAR=1 lake test
+```
+
+## Public API Overview
+
+- `SyncFs.SyncMode` — `.full` (default), `.barrier`, `.none`
+- `SyncFs.SyncFile`:
+  - `openAppend`, `openCreateTrunc`, `openReadWrite`
+  - `writeAll`, `writevAll`, `syncData`, `syncAll`
+  - `writeAllAndSync`, `writevAllAndSync`
+  - `pread`, `pwriteAll`, `size`, `truncate`
+  - `close`, `withAppend`
+- `SyncFs.syncFile`, `SyncFs.syncDir`
+- `SyncFs.atomicRename`, `SyncFs.atomicWriteFile`, `SyncFs.atomicWriteFilev`
