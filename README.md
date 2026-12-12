@@ -2,9 +2,11 @@
 
 [![CI](https://github.com/ma2bd/lean-syncfs/actions/workflows/ci.yml/badge.svg)](https://github.com/ma2bd/lean-syncfs/actions/workflows/ci.yml)
 [![API Docs](https://github.com/ma2bd/lean-syncfs/actions/workflows/docs.yml/badge.svg)](https://ma2bd.github.io/lean-syncfs/)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
 Minimal, crash-safe POSIX file, WAL, and directory durability for **Lean 4.36.0**.
-([API Documentation](https://ma2bd.github.io/lean-syncfs/))
+
+- **API Documentation (GitHub Pages):** <https://ma2bd.github.io/lean-syncfs/>
 
 Lean 4's `Init.System.IO` exposes `IO.FS.Handle.flush` (`fflush(3)` to the OS page cache), not storage durability barriers (`fdatasync(2)`, macOS `F_FULLFSYNC`, or directory `fsync(2)`). `lean-syncfs` fills that exact gap with:
 
@@ -138,18 +140,24 @@ lake test
 LEAN_ABORT_ON_NONLINEAR=1 lake test
 ```
 
-## API Documentation (`doc-gen4`)
+## API Documentation (`doc-gen4` & GitHub Pages)
 
-Documentation is built via the isolated [`docbuild/`](docbuild/lakefile.toml) project so the main
-package retains zero external Lean dependencies:
+The API reference is automatically built with `doc-gen4` and published to GitHub Pages on every push to `main`:
+
+- **Site index:** <https://ma2bd.github.io/lean-syncfs/>
+- **Root module:** [`SyncFs`](https://ma2bd.github.io/lean-syncfs/SyncFs.html)
+- **Types (`SyncMode`, `SyncFile`):** [`SyncFs.Types`](https://ma2bd.github.io/lean-syncfs/SyncFs/Types.html)
+- **File & WAL operations:** [`SyncFs.File`](https://ma2bd.github.io/lean-syncfs/SyncFs/File.html)
+- **Directory sync & atomic replacement:** [`SyncFs.Atomic`](https://ma2bd.github.io/lean-syncfs/SyncFs/Atomic.html)
+
+To build the documentation locally via the isolated [`docbuild/`](docbuild/lakefile.toml) project (keeping the main package free of external Lean dependencies):
 
 ```sh
 cd docbuild
 lake build SyncFs:docs
 ```
 
-The generated static site is written to `docbuild/.lake/build/doc/` and published automatically
-to <https://ma2bd.github.io/lean-syncfs/> on pushes to `main`.
+The generated static site is written to `docbuild/.lake/build/doc/`.
 
 ## Public API Overview
 
@@ -162,3 +170,14 @@ to <https://ma2bd.github.io/lean-syncfs/> on pushes to `main`.
   - `close`, `withAppend`
 - `SyncFs.syncFile`, `SyncFs.syncDir`
 - `SyncFs.atomicRename`, `SyncFs.atomicWriteFile`, `SyncFs.atomicWriteFilev`
+
+## License
+
+Dual-licensed under either of:
+
+- [MIT License](LICENSE-MIT)
+- [Apache License, Version 2.0](LICENSE-APACHE)
+
+at your option (`MIT OR Apache-2.0`). Unless you explicitly state otherwise, any contribution
+intentionally submitted for inclusion in this repository shall be dual-licensed as above, without
+any additional terms or conditions.
