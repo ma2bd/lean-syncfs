@@ -2,10 +2,12 @@ import Lake
 open Lake DSL
 
 package «lean-syncfs» where
+  version := v!"0.1.0"
+  description := "Minimal crash-safe POSIX file, WAL, and directory durability for Lean 4"
   homepage := "https://ma2bd.github.io/lean-syncfs/"
   license := "MIT OR Apache-2.0"
   licenseFiles := #["LICENSE-MIT", "LICENSE-APACHE"]
-  keywords := #["posix", "fsync", "fdatasync", "wal", "durability", "storage"]
+  keywords := #["posix", "ffi", "fsync", "fdatasync", "wal", "durability", "storage"]
   leanOptions := #[
     ⟨`warningAsError, true⟩
   ]
