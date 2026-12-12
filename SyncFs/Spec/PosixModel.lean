@@ -7,28 +7,22 @@ public section
 /-!
 # `SyncFs.Spec.PosixModel` — Adversarial POSIX Crash Model & Refinement Proofs
 
-Formalizes a realistic POSIX page-cache + non-volatile disk crash model (separate
-volatile vs. durable state for both inode contents and directory entries) and proves:
+Formalizes a realistic POSIX page-cache + non-volatile disk crash model with separate
+volatile vs. durable state for both inode contents and **per-directory** entries:
 
-1. **Positive refinement theorems** (zero `sorry`, strictly `Init`):
-   - `atomicWrite_step_crashSafe`: crashing at *any* step of the 6-step `atomicWriteFile`
-     protocol satisfies `AtomicWriteCrashSafe`.
-   - `atomicWrite_durable`: after `syncDir` completes, every subsequent crash satisfies
-     `AtomicWriteDurable` (and preserves `CleanFs`).
-   - `atomicWrite_preRename_rollback`: unlinking `tmp` after any pre-rename error satisfies
-     `AtomicWriteRollback`.
-   - `walAppend_crashSafe` / `walAppend_durable`: `writeAllAndSync` / `writevAllAndSync`
-     on a durably linked WAL satisfies `WalAppendCrashSafe` mid-call and `WalAppendDurable`
-     after `syncData`.
-   - `atomicRename_crashSafe` / `atomicRename_durable`: `atomicRename` satisfies
-     `AtomicRenameCrashSafe` mid-call and `AtomicRenameDurable` after `syncDir`.
-2. **Negative counterexamples** proving every durability barrier is strictly necessary:
-   - `omitting_syncAll_breaks_atomicWrite`: omitting step 3 (`syncAll` before `rename`)
-     allows a crash to produce a zero-length/corrupted target file.
-   - `omitting_syncDir_breaks_atomicWrite_durability`: omitting step 6 (`syncDir` after
-     `rename`) allows a crash after return to revert `target` to its pre-write value.
-   - `omitting_initial_syncDir_loses_new_wal`: omitting initial `syncDir` after creating
-     a new WAL file allows a crash after `writeAllAndSync` to lose the file completely.
+- `syncDirFs parentOf dir fs` flushes **only** directory entries whose `parentOf p = dir`,
+  accurately modeling POSIX directory `fsync(2)` (syncing `dirA` does *not* make `dirB`
+  durable).
+- Positive refinement theorems (zero `sorry`, zero `Classical.choice`, strictly `Init`):
+  - `atomicWrite_step_crashSafe`, `atomicWrite_durable`, `atomicWrite_preserves_clean`,
+    `atomicWrite_preRename_rollback` (requiring `parentOf tmp = parentOf target`).
+  - `walAppend_crashSafe`, `walAppend_durable`, `walAppend_preserves_clean`.
+  - `atomicRename_crashSafe`, `atomicRename_durable`, `atomicRename_preserves_clean`.
+- Four mechanized negative counterexamples proving every barrier is strictly necessary:
+  - `omitting_syncAll_breaks_atomicWrite`
+  - `omitting_syncDir_breaks_atomicWrite_durability`
+  - `syncing_wrong_dir_breaks_atomicWrite_durability`
+  - `omitting_initial_syncDir_loses_new_wal`
 -/
 
 namespace SyncFs.Spec
@@ -48,7 +42,7 @@ structure InodeState where
   volatile : Bytes
   /-- Whether pending dirty writes are strictly appends on top of `durable`. -/
   appendOnly : Bool
-  deriving Repr, BEq, DecidableEq
+  deriving Repr, DecidableEq
 
 /--
 POSIX filesystem state with separate volatile page-cache and durable storage views
@@ -57,7 +51,7 @@ for both directory entries (`volDir` / `durDir`) and inodes (`inodes`).
 structure PosixFs where
   /-- Volatile directory table in the OS page cache. -/
   volDir : Path → Option InodeId
-  /-- Durable directory table persisted by `syncDir`. -/
+  /-- Durable directory table persisted per parent directory by `syncDir`. -/
   durDir : Path → Option InodeId
   /-- Inode table mapping inode IDs to their durable/volatile byte state. -/
   inodes : InodeId → Option InodeState
@@ -107,6 +101,18 @@ to an allocated inode.
   (∀ p, fs.volDir p = fs.durDir p) ∧
   (∀ ino st, fs.inodes ino = some st → st.durable = st.volatile) ∧
   (∀ p ino, fs.durDir p = some ino → ∃ st, fs.inodes ino = some st)
+
+/-- Empty clean filesystem (non-vacuity witness for `CleanFs`). -/
+@[expose] def emptyFs : PosixFs where
+  volDir _ := none
+  durDir _ := none
+  inodes _ := none
+
+/-- Constructive non-vacuity witness: `emptyFs` satisfies `CleanFs`. -/
+theorem emptyFs_clean : CleanFs emptyFs := by
+  refine ⟨fun _ => rfl, ?_, ?_⟩
+  · intro _ _ h; cases h
+  · intro _ _ h; cases h
 
 /-! ### Primitive POSIX Operations -/
 
@@ -161,10 +167,14 @@ to an allocated inode.
   durDir := fs.durDir
   inodes := fs.inodes
 
-/-- Directory durability barrier (`syncDir`): flushes `durDir := volDir`. -/
-@[expose] def syncDirFs (fs : PosixFs) : PosixFs where
+/--
+Per-directory durability barrier (`syncDir dir`): flushes volatile directory entries
+**only** for paths `p` with `parentOf p = dir`. Directory entries in any other directory
+remain untouched.
+-/
+@[expose] def syncDirFs (parentOf : Path → Path) (dir : Path) (fs : PosixFs) : PosixFs where
   volDir := fs.volDir
-  durDir := fs.volDir
+  durDir p := if parentOf p = dir then fs.volDir p else fs.durDir p
   inodes := fs.inodes
 
 /-! ### Helper Lemmas -/
@@ -227,6 +237,19 @@ theorem cleanFs_crash_eq {fs : PosixFs} {rec : DiskView}
     have hRec := recInode_synced hRecIno hSt (hSynced ino st hSt)
     simp [hSt, hRec]
 
+/-- Constructive non-vacuity witness: every `CleanFs` admits a `PosixCrash` (namely `durableDisk`). -/
+theorem cleanFs_crash_exists {fs : PosixFs} (hClean : CleanFs fs) :
+    PosixCrash fs (durableDisk fs) := by
+  refine ⟨fs.durDir, fun ino => (fs.inodes ino).map (·.durable),
+    fun _ => Or.inl rfl, ?_, fun _ => rfl⟩
+  intro ino
+  dsimp only
+  cases hGet : fs.inodes ino with
+  | none => trivial
+  | some st =>
+    have hSync := hClean.2.1 ino st hGet
+    simp [InodeCrash, hSync]
+
 /-! ### 1. Six-Step `atomicWriteFile` / `atomicWriteFilev` Protocol -/
 
 /-- Intermediate states of the 6-step `atomicWriteFile` / `atomicWriteFilev` protocol. -/
@@ -241,24 +264,26 @@ inductive AtomicWriteStep where
   | syncedTmp
   /-- After step 5: `rename(tmp, target)`. -/
   | renamed
-  /-- After step 6: `syncDir(parentDir)` (protocol complete). -/
+  /-- After step 6: `syncDir(parentOf target)` (protocol complete). -/
   | done
   deriving Repr, BEq, DecidableEq
 
-/-- Execute `atomicWriteFile` from `fs0` up to the given `step`. -/
-@[expose] def atomicWriteState (fs0 : PosixFs) (target tmp : Path) (ino : InodeId)
-    (newBytes : Bytes) : AtomicWriteStep → PosixFs
+/-- Execute `atomicWriteFile` from `fs0` up to `step`, syncing `parentOf target` at step 6. -/
+@[expose] def atomicWriteState (parentOf : Path → Path) (fs0 : PosixFs)
+    (target tmp : Path) (ino : InodeId) (newBytes : Bytes) : AtomicWriteStep → PosixFs
   | .init       => fs0
   | .createdTmp => createFile fs0 tmp ino
   | .writtenTmp => writeInode (createFile fs0 tmp ino) ino newBytes
   | .syncedTmp  => syncInode (writeInode (createFile fs0 tmp ino) ino newBytes) ino
   | .renamed    => renamePath (syncInode (writeInode (createFile fs0 tmp ino) ino newBytes) ino) tmp target
-  | .done       => syncDirFs (renamePath (syncInode (writeInode (createFile fs0 tmp ino) ino newBytes) ino) tmp target)
+  | .done       => syncDirFs parentOf (parentOf target)
+                     (renamePath (syncInode (writeInode (createFile fs0 tmp ino) ino newBytes) ino) tmp target)
 
 private theorem atomicWrite_other_inode_unchanged
-    {fs0 : PosixFs} {target tmp : Path} {ino other : InodeId} {newBytes : Bytes}
+    {parentOf : Path → Path} {fs0 : PosixFs} {target tmp : Path}
+    {ino other : InodeId} {newBytes : Bytes}
     (step : AtomicWriteStep) (hNe : other ≠ ino) :
-    (atomicWriteState fs0 target tmp ino newBytes step).inodes other = fs0.inodes other := by
+    (atomicWriteState parentOf fs0 target tmp ino newBytes step).inodes other = fs0.inodes other := by
   cases step <;> simp [atomicWriteState, createFile, writeInode, syncInode, renamePath, syncDirFs, hNe]
 
 private theorem atomicWrite_fresh_not_referenced
@@ -271,17 +296,17 @@ private theorem atomicWrite_fresh_not_referenced
   cases hSt
 
 private theorem atomicWrite_frame_path
-    {fs0 : PosixFs} {target tmp p : Path} {ino : InodeId} {newBytes : Bytes}
-    {rec : DiskView} (step : AtomicWriteStep)
+    {parentOf : Path → Path} {fs0 : PosixFs} {target tmp p : Path}
+    {ino : InodeId} {newBytes : Bytes} {rec : DiskView} (step : AtomicWriteStep)
     (hClean : CleanFs fs0) (hFreshIno : fs0.inodes ino = none)
-    (hCrash : PosixCrash (atomicWriteState fs0 target tmp ino newBytes step) rec)
+    (hCrash : PosixCrash (atomicWriteState parentOf fs0 target tmp ino newBytes step) rec)
     (hNeTarget : p ≠ target) (hNeTmp : p ≠ tmp) :
     rec p = durableDisk fs0 p := by
   obtain ⟨recDir, recInodes, hRecDir, hRecIno, hRecView⟩ := hCrash
   rw [hRecView p]
   have hDirStep :
-      (atomicWriteState fs0 target tmp ino newBytes step).durDir p = fs0.durDir p ∧
-      (atomicWriteState fs0 target tmp ino newBytes step).volDir p = fs0.durDir p := by
+      (atomicWriteState parentOf fs0 target tmp ino newBytes step).durDir p = fs0.durDir p ∧
+      (atomicWriteState parentOf fs0 target tmp ino newBytes step).volDir p = fs0.durDir p := by
     cases step <;>
       simp [atomicWriteState, createFile, writeInode, syncInode, renamePath, syncDirFs,
             hNeTarget, hNeTmp, hClean.1 p]
@@ -299,7 +324,7 @@ private theorem atomicWrite_frame_path
       subst hEq
       exact atomicWrite_fresh_not_referenced hClean hFreshIno hCur
     obtain ⟨st, hSt⟩ := hClean.2.2 p other hCur
-    have hInoStep : (atomicWriteState fs0 target tmp ino newBytes step).inodes other = some st := by
+    have hInoStep : (atomicWriteState parentOf fs0 target tmp ino newBytes step).inodes other = some st := by
       rw [atomicWrite_other_inode_unchanged step hNeIno, hSt]
     have hRec := recInode_synced hRecIno hInoStep (hClean.2.1 other st hSt)
     simp [hSt, hRec]
@@ -313,12 +338,12 @@ crashing at **any** step of the 6-step `atomicWriteFile` protocol satisfies `Ato
 corrupted), and every path other than `target` and `tmp` is completely untouched.
 -/
 theorem atomicWrite_step_crashSafe
-    {fs0 : PosixFs} {target tmp : Path} {ino : InodeId} {newBytes : Bytes}
-    {rec : DiskView} (step : AtomicWriteStep)
+    {parentOf : Path → Path} {fs0 : PosixFs} {target tmp : Path}
+    {ino : InodeId} {newBytes : Bytes} {rec : DiskView} (step : AtomicWriteStep)
     (hClean : CleanFs fs0)
     (hFreshIno : fs0.inodes ino = none)
     (hNe : tmp ≠ target)
-    (hCrash : PosixCrash (atomicWriteState fs0 target tmp ino newBytes step) rec) :
+    (hCrash : PosixCrash (atomicWriteState parentOf fs0 target tmp ino newBytes step) rec) :
     AtomicWriteCrashSafe (durableDisk fs0) target tmp newBytes rec := by
   refine ⟨?_, fun p hpT hpTmp => atomicWrite_frame_path step hClean hFreshIno hCrash hpT hpTmp⟩
   obtain ⟨recDir, recInodes, hRecDir, hRecIno, hRecView⟩ := hCrash
@@ -337,12 +362,12 @@ theorem atomicWrite_step_crashSafe
         subst h
         exact atomicWrite_fresh_not_referenced hClean hFreshIno hCur
       obtain ⟨st, hSt⟩ := hClean.2.2 target other hCur
-      have hInoStep : (atomicWriteState fs0 target tmp ino newBytes step).inodes other = some st := by
+      have hInoStep : (atomicWriteState parentOf fs0 target tmp ino newBytes step).inodes other = some st := by
         rw [atomicWrite_other_inode_unchanged step hNeIno, hSt]
       have hRec := recInode_synced hRecIno hInoStep (hClean.2.1 other st hSt)
       simp [hSt, hRec]
   have hTargetNew :
-      (atomicWriteState fs0 target tmp ino newBytes step).inodes ino =
+      (atomicWriteState parentOf fs0 target tmp ino newBytes step).inodes ino =
         some ⟨newBytes, newBytes, false⟩ →
       recDir target = some ino →
       (recDir target).bind recInodes = some newBytes := by
@@ -408,16 +433,18 @@ theorem atomicWrite_step_crashSafe
 /--
 **Theorem (Post-Return Durability of `atomicWriteFile` / `atomicWriteFilev`).**
 
-Once step 6 (`syncDir`) completes, **every** subsequent crash recovers `target` to
-`some newBytes`, leaves `tmp` absent (`none`), and preserves every other path.
+Given `parentOf tmp = parentOf target` (temp file created in the same parent directory),
+once step 6 (`syncDir (parentOf target)`) completes, **every** subsequent crash recovers
+`target` to `some newBytes`, leaves `tmp` absent (`none`), and preserves every other path.
 -/
 theorem atomicWrite_durable
-    {fs0 : PosixFs} {target tmp : Path} {ino : InodeId} {newBytes : Bytes}
-    {rec : DiskView}
+    {parentOf : Path → Path} {fs0 : PosixFs} {target tmp : Path}
+    {ino : InodeId} {newBytes : Bytes} {rec : DiskView}
     (hClean : CleanFs fs0)
     (hFreshIno : fs0.inodes ino = none)
     (hNe : tmp ≠ target)
-    (hCrash : PosixCrash (atomicWriteState fs0 target tmp ino newBytes .done) rec) :
+    (hSameDir : parentOf tmp = parentOf target)
+    (hCrash : PosixCrash (atomicWriteState parentOf fs0 target tmp ino newBytes .done) rec) :
     AtomicWriteDurable (durableDisk fs0) target tmp newBytes rec := by
   have hFrame : ∀ p, p ≠ target → p ≠ tmp → rec p = durableDisk fs0 p :=
     fun p hpT hpTmp => atomicWrite_frame_path .done hClean hFreshIno hCrash hpT hpTmp
@@ -428,7 +455,7 @@ theorem atomicWrite_durable
       cases hRecDir target with
       | inl h => simpa [atomicWriteState, createFile, writeInode, syncInode, renamePath, syncDirFs] using h
       | inr h => simpa [atomicWriteState, createFile, writeInode, syncInode, renamePath, syncDirFs] using h
-    have hInoNew : (atomicWriteState fs0 target tmp ino newBytes .done).inodes ino =
+    have hInoNew : (atomicWriteState parentOf fs0 target tmp ino newBytes .done).inodes ino =
         some ⟨newBytes, newBytes, false⟩ := by
       simp [atomicWriteState, createFile, writeInode, syncInode, renamePath, syncDirFs]
     rw [hDirT]
@@ -438,17 +465,34 @@ theorem atomicWrite_durable
     have hDirTmp : recDir tmp = none := by
       cases hRecDir tmp with
       | inl h =>
-        simpa [atomicWriteState, createFile, writeInode, syncInode, renamePath, syncDirFs, hNe] using h
+        simpa [atomicWriteState, createFile, writeInode, syncInode, renamePath, syncDirFs,
+               hNe, hSameDir] using h
       | inr h =>
-        simpa [atomicWriteState, createFile, writeInode, syncInode, renamePath, syncDirFs, hNe] using h
+        simpa [atomicWriteState, createFile, writeInode, syncInode, renamePath, syncDirFs,
+               hNe] using h
     simp [hDirTmp]
 
-/-- Completing `atomicWriteFile` preserves `CleanFs`, enabling sequential composition. -/
+/--
+Completing `atomicWriteFile` (with `parentOf tmp = parentOf target` and fresh `tmp`
+where `fs0.durDir tmp = none`) preserves `CleanFs`, enabling sequential composition.
+-/
 theorem atomicWrite_preserves_clean
-    {fs0 : PosixFs} {target tmp : Path} {ino : InodeId} {newBytes : Bytes}
-    (hClean : CleanFs fs0) :
-    CleanFs (atomicWriteState fs0 target tmp ino newBytes .done) := by
-  refine ⟨fun p => rfl, ?_, ?_⟩
+    {parentOf : Path → Path} {fs0 : PosixFs} {target tmp : Path}
+    {ino : InodeId} {newBytes : Bytes}
+    (hClean : CleanFs fs0)
+    (hSameDir : parentOf tmp = parentOf target) :
+    CleanFs (atomicWriteState parentOf fs0 target tmp ino newBytes .done) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro p
+    by_cases hpT : p = target
+    · subst hpT
+      simp [atomicWriteState, createFile, writeInode, syncInode, renamePath, syncDirFs]
+    · by_cases hpTmp : p = tmp
+      · subst hpTmp
+        simp [atomicWriteState, createFile, writeInode, syncInode, renamePath, syncDirFs,
+              hpT, hSameDir]
+      · simp [atomicWriteState, createFile, writeInode, syncInode, renamePath, syncDirFs,
+              hpT, hpTmp, hClean.1 p]
   · intro i st hGet
     by_cases hi : i = ino
     · subst hi
@@ -465,7 +509,8 @@ theorem atomicWrite_preserves_clean
         simp [atomicWriteState, createFile, writeInode, syncInode, renamePath, syncDirFs]⟩
     · by_cases hpTmp : p = tmp
       · subst hpTmp
-        simp [atomicWriteState, createFile, writeInode, syncInode, renamePath, syncDirFs, hpT] at hDir
+        simp [atomicWriteState, createFile, writeInode, syncInode, renamePath, syncDirFs,
+              hpT, hSameDir] at hDir
       · simp [atomicWriteState, createFile, writeInode, syncInode, renamePath, syncDirFs,
               hpT, hpTmp, hClean.1 p] at hDir
         obtain ⟨st, hSt⟩ := hClean.2.2 p i hDir
@@ -484,21 +529,21 @@ executes `unlink(tmp)`, `target` (and every path `p ≠ tmp`) recovers to its ex
 pre-operation durable state.
 -/
 theorem atomicWrite_preRename_rollback
-    {fs0 : PosixFs} {target tmp : Path} {ino : InodeId} {newBytes : Bytes}
-    {rec : DiskView} (step : AtomicWriteStep)
+    {parentOf : Path → Path} {fs0 : PosixFs} {target tmp : Path}
+    {ino : InodeId} {newBytes : Bytes} {rec : DiskView} (step : AtomicWriteStep)
     (hPreRename : step = .createdTmp ∨ step = .writtenTmp ∨ step = .syncedTmp)
     (hClean : CleanFs fs0)
     (hFreshIno : fs0.inodes ino = none)
     (hNe : tmp ≠ target)
-    (hCrash : PosixCrash (unlinkPath (atomicWriteState fs0 target tmp ino newBytes step) tmp) rec) :
+    (hCrash : PosixCrash (unlinkPath (atomicWriteState parentOf fs0 target tmp ino newBytes step) tmp) rec) :
     AtomicWriteRollback (durableDisk fs0) target tmp rec := by
   have hEveryOther : ∀ p, p ≠ tmp → rec p = durableDisk fs0 p := by
     intro p hpTmp
     obtain ⟨recDir, recInodes, hRecDir, hRecIno, hRecView⟩ := hCrash
     rw [hRecView p]
     have hDirEq :
-        (unlinkPath (atomicWriteState fs0 target tmp ino newBytes step) tmp).durDir p = fs0.durDir p ∧
-        (unlinkPath (atomicWriteState fs0 target tmp ino newBytes step) tmp).volDir p = fs0.durDir p := by
+        (unlinkPath (atomicWriteState parentOf fs0 target tmp ino newBytes step) tmp).durDir p = fs0.durDir p ∧
+        (unlinkPath (atomicWriteState parentOf fs0 target tmp ino newBytes step) tmp).volDir p = fs0.durDir p := by
       rcases hPreRename with rfl | rfl | rfl <;>
         simp [unlinkPath, atomicWriteState, createFile, writeInode, syncInode, hpTmp, hClean.1 p]
     have hdp : recDir p = fs0.durDir p := by
@@ -516,7 +561,7 @@ theorem atomicWrite_preRename_rollback
         exact atomicWrite_fresh_not_referenced hClean hFreshIno hCur
       obtain ⟨st, hSt⟩ := hClean.2.2 p other hCur
       have hInoUnchanged :
-          (unlinkPath (atomicWriteState fs0 target tmp ino newBytes step) tmp).inodes other = some st := by
+          (unlinkPath (atomicWriteState parentOf fs0 target tmp ino newBytes step) tmp).inodes other = some st := by
         simp [unlinkPath, atomicWrite_other_inode_unchanged step hNeIno, hSt]
       have hRec := recInode_synced hRecIno hInoUnchanged (hClean.2.1 other st hSt)
       simp [hSt, hRec]
@@ -731,19 +776,21 @@ theorem atomicRename_crashSafe
       simp [hSt, hRec]
 
 /--
-**Theorem (Post-Return Durability of `atomicRename`).**
+**Theorem (Post-Return Durability of Same-Directory `atomicRename`).**
 
-Once `syncDir` completes after `rename(src, dst)` (`src ≠ dst`), `dst` durably resolves to
+For `src ≠ dst` in the same parent directory (`parentOf src = parentOf dst`), once
+`syncDir (parentOf dst)` completes after `rename(src, dst)`, `dst` durably resolves to
 `some srcBytes`, `src` is durably removed (`none`), and all other paths are untouched.
 -/
 theorem atomicRename_durable
-    {fs0 : PosixFs} {src dst : Path} {ino : InodeId} {st0 : InodeState}
-    {rec : DiskView}
+    {parentOf : Path → Path} {fs0 : PosixFs} {src dst : Path}
+    {ino : InodeId} {st0 : InodeState} {rec : DiskView}
     (hClean : CleanFs fs0)
     (hSrcDir : fs0.durDir src = some ino)
     (hSrcIno : fs0.inodes ino = some st0)
     (hNe : src ≠ dst)
-    (hCrash : PosixCrash (syncDirFs (renamePath fs0 src dst)) rec) :
+    (hSameDir : parentOf src = parentOf dst)
+    (hCrash : PosixCrash (syncDirFs parentOf (parentOf dst) (renamePath fs0 src dst)) rec) :
     AtomicRenameDurable (durableDisk fs0) src dst st0.durable rec := by
   obtain ⟨recDir, recInodes, hRecDir, hRecIno, hRecView⟩ := hCrash
   have hRecSrcIno : recInodes ino = some st0.durable :=
@@ -759,7 +806,7 @@ theorem atomicRename_durable
   · rw [hRecView src]
     have hDirS : recDir src = none := by
       cases hRecDir src with
-      | inl h => simpa [syncDirFs, renamePath, hNe] using h
+      | inl h => simpa [syncDirFs, renamePath, hNe, hSameDir] using h
       | inr h => simpa [syncDirFs, renamePath, hNe] using h
     simp [hDirS]
   · intro q hqSrc hqDst
@@ -776,6 +823,35 @@ theorem atomicRename_durable
       obtain ⟨st, hSt⟩ := hClean.2.2 q other hCur
       have hRec := recInode_synced hRecIno hSt (hClean.2.1 other st hSt)
       simp [hSt, hRec]
+
+/--
+Completing a same-directory `atomicRename` (`parentOf src = parentOf dst`) preserves `CleanFs`,
+enabling sequential composition with `atomicWriteFile` and `walAppend`.
+-/
+theorem atomicRename_preserves_clean
+    {parentOf : Path → Path} {fs0 : PosixFs} {src dst : Path}
+    (hClean : CleanFs fs0)
+    (hSameDir : parentOf src = parentOf dst) :
+    CleanFs (syncDirFs parentOf (parentOf dst) (renamePath fs0 src dst)) := by
+  refine ⟨?_, hClean.2.1, ?_⟩
+  · intro p
+    by_cases hpD : p = dst
+    · subst hpD
+      simp [syncDirFs, renamePath]
+    · by_cases hpS : p = src
+      · subst hpS
+        simp [syncDirFs, renamePath, hpD, hSameDir]
+      · simp [syncDirFs, renamePath, hpD, hpS, hClean.1 p]
+  · intro p i hDir
+    by_cases hpD : p = dst
+    · subst hpD
+      simp [syncDirFs, renamePath, hClean.1 src] at hDir
+      exact hClean.2.2 src i hDir
+    · by_cases hpS : p = src
+      · subst hpS
+        simp [syncDirFs, renamePath, hpD, hSameDir] at hDir
+      · simp [syncDirFs, renamePath, hpD, hpS, hClean.1 p] at hDir
+        exact hClean.2.2 p i hDir
 
 /-! ### 4. Mechanized Negative Counterexamples (Why Every Barrier Is Necessary) -/
 
@@ -836,32 +912,36 @@ Stopping at `AtomicWriteStep.renamed` without calling `syncDir` admits a valid `
 where `target` reverts to its old durable contents, violating `AtomicWriteDurable`.
 -/
 theorem omitting_syncDir_breaks_atomicWrite_durability :
-    ∃ (fs0 : PosixFs) (target tmp : Path) (ino : InodeId) (newBytes : Bytes) (rec : DiskView),
+    ∃ (parentOf : Path → Path) (fs0 : PosixFs) (target tmp : Path)
+      (ino : InodeId) (newBytes : Bytes) (rec : DiskView),
       CleanFs fs0 ∧
       fs0.inodes ino = none ∧
       tmp ≠ target ∧
-      PosixCrash (atomicWriteState fs0 target tmp ino newBytes .renamed) rec ∧
+      parentOf tmp = parentOf target ∧
+      PosixCrash (atomicWriteState parentOf fs0 target tmp ino newBytes .renamed) rec ∧
       ¬ AtomicWriteDurable (durableDisk fs0) target tmp newBytes rec := by
+  let parentOf : Path → Path := fun _ => "/data"
   let oldBytes : Bytes := [1]
   let newBytes : Bytes := [2]
   let fs0 : PosixFs := {
-    volDir := fun p => if p = "target" then some 0 else none
-    durDir := fun p => if p = "target" then some 0 else none
+    volDir := fun p => if p = "/data/target" then some 0 else none
+    durDir := fun p => if p = "/data/target" then some 0 else none
     inodes := fun i => if i = 0 then some ⟨oldBytes, oldBytes, false⟩ else none
   }
-  let unsyncedDirFs := atomicWriteState fs0 "target" "tmp" 1 newBytes .renamed
+  let unsyncedDirFs := atomicWriteState parentOf fs0 "/data/target" "/data/tmp" 1 newBytes .renamed
   let recInodes : InodeId → Option Bytes := fun i =>
     if i = 0 then some oldBytes else if i = 1 then some newBytes else none
   let recDir : Path → Option InodeId := unsyncedDirFs.durDir
   let recView : DiskView := fun p => (recDir p).bind recInodes
-  refine ⟨fs0, "target", "tmp", 1, newBytes, recView, ?_, rfl, by decide, ?_, ?_⟩
+  refine ⟨parentOf, fs0, "/data/target", "/data/tmp", 1, newBytes, recView,
+          ?_, rfl, by decide, rfl, ?_, ?_⟩
   · refine ⟨fun _ => rfl, ?_, ?_⟩
     · intro i st h
       by_cases hi : i = 0
       · subst hi; simp [fs0] at h; rw [← h]
       · simp [fs0, hi] at h
     · intro p i h
-      by_cases hp : p = "target"
+      by_cases hp : p = "/data/target"
       · subst hp; simp [fs0] at h; subst h; exact ⟨⟨oldBytes, oldBytes, false⟩, rfl⟩
       · simp [fs0, hp] at h
   · refine ⟨recDir, recInodes, fun p => Or.inl rfl, ?_, fun _ => rfl⟩
@@ -882,7 +962,73 @@ theorem omitting_syncDir_breaks_atomicWrite_durability :
           writeInode, createFile, fs0, oldBytes, newBytes] at hT
 
 /--
-**Counterexample 3: Creating a new WAL file and syncing its data without initial `syncDir`
+**Counterexample 3: Syncing the wrong directory (`otherDir ≠ parentOf target`) breaks durability.**
+
+Demonstrates why per-directory modeling matters: calling `syncDirFs` on an unrelated directory
+leaves `target`'s directory entry unsynced and allows a crash to revert `target`.
+-/
+theorem syncing_wrong_dir_breaks_atomicWrite_durability :
+    ∃ (parentOf : Path → Path) (fs0 : PosixFs) (target tmp wrongDir : Path)
+      (ino : InodeId) (newBytes : Bytes) (rec : DiskView),
+      CleanFs fs0 ∧
+      fs0.inodes ino = none ∧
+      tmp ≠ target ∧
+      parentOf tmp = parentOf target ∧
+      wrongDir ≠ parentOf target ∧
+      PosixCrash
+        (syncDirFs parentOf wrongDir
+          (atomicWriteState parentOf fs0 target tmp ino newBytes .renamed)) rec ∧
+      ¬ AtomicWriteDurable (durableDisk fs0) target tmp newBytes rec := by
+  let parentOf : Path → Path := fun p => if p = "/other/x" then "/other" else "/data"
+  let oldBytes : Bytes := [1]
+  let newBytes : Bytes := [2]
+  let fs0 : PosixFs := {
+    volDir := fun p => if p = "/data/target" then some 0 else none
+    durDir := fun p => if p = "/data/target" then some 0 else none
+    inodes := fun i => if i = 0 then some ⟨oldBytes, oldBytes, false⟩ else none
+  }
+  let wrongSyncFs :=
+    syncDirFs parentOf "/other"
+      (atomicWriteState parentOf fs0 "/data/target" "/data/tmp" 1 newBytes .renamed)
+  let recInodes : InodeId → Option Bytes := fun i =>
+    if i = 0 then some oldBytes else if i = 1 then some newBytes else none
+  let recDir : Path → Option InodeId := wrongSyncFs.durDir
+  let recView : DiskView := fun p => (recDir p).bind recInodes
+  refine ⟨parentOf, fs0, "/data/target", "/data/tmp", "/other", 1, newBytes, recView,
+          ?_, rfl, by decide, rfl, by decide, ?_, ?_⟩
+  · refine ⟨fun _ => rfl, ?_, ?_⟩
+    · intro i st h
+      by_cases hi : i = 0
+      · subst hi; simp [fs0] at h; rw [← h]
+      · simp [fs0, hi] at h
+    · intro p i h
+      by_cases hp : p = "/data/target"
+      · subst hp; simp [fs0] at h; subst h; exact ⟨⟨oldBytes, oldBytes, false⟩, rfl⟩
+      · simp [fs0, hp] at h
+  · refine ⟨recDir, recInodes, fun p => Or.inl rfl, ?_, fun _ => rfl⟩
+    intro i
+    by_cases h1 : i = 1
+    · subst h1
+      simp [syncDirFs, atomicWriteState, renamePath, syncInode, writeInode, createFile,
+            fs0, recInodes, InodeCrash]
+    · by_cases h0 : i = 0
+      · subst h0
+        simp [syncDirFs, atomicWriteState, renamePath, syncInode, writeInode, createFile,
+              fs0, recInodes, InodeCrash]
+      · simp [syncDirFs, atomicWriteState, renamePath, syncInode, writeInode, createFile,
+              fs0, recInodes, h0, h1]
+  · intro hDur
+    have hT := hDur.1
+    have h1 : "/data/target" ≠ "/other/x" := by decide
+    have h2 : "/data" ≠ "/other" := by decide
+    have h3 : oldBytes ≠ newBytes := by decide
+    simp only [recView, recDir, recInodes, wrongSyncFs, syncDirFs, parentOf, atomicWriteState,
+               renamePath, syncInode, writeInode, createFile, fs0, h1, h2, ↓reduceIte,
+               Option.bind_some, Option.some.injEq] at hT
+    exact h3 hT
+
+/--
+**Counterexample 4: Creating a new WAL file and syncing its data without initial `syncDir`
 can lose the entire WAL file on crash.**
 -/
 theorem omitting_initial_syncDir_loses_new_wal :
@@ -892,25 +1038,18 @@ theorem omitting_initial_syncDir_loses_new_wal :
       PosixCrash (syncInode (appendInode (createFile fs0 wal ino) ino payload) ino) rec ∧
       rec wal = none := by
   let payload : Bytes := [42]
-  let fs0 : PosixFs := {
-    volDir := fun _ => none
-    durDir := fun _ => none
-    inodes := fun _ => none
-  }
+  let fs0 : PosixFs := emptyFs
   let walFs := syncInode (appendInode (createFile fs0 "wal.log" 0) 0 payload) 0
   let recInodes : InodeId → Option Bytes := fun i => if i = 0 then some payload else none
   let recDir : Path → Option InodeId := walFs.durDir
   let recView : DiskView := fun p => (recDir p).bind recInodes
-  refine ⟨fs0, "wal.log", 0, payload, recView, ?_, rfl, ?_, ?_⟩
-  · refine ⟨fun _ => rfl, ?_, ?_⟩
-    · intro _ _ h; cases h
-    · intro _ _ h; cases h
+  refine ⟨fs0, "wal.log", 0, payload, recView, emptyFs_clean, rfl, ?_, ?_⟩
   · refine ⟨recDir, recInodes, fun p => Or.inl rfl, ?_, fun _ => rfl⟩
     intro i
     by_cases h0 : i = 0
     · subst h0
-      simp [syncInode, appendInode, createFile, fs0, recInodes, InodeCrash]
-    · simp [syncInode, appendInode, createFile, fs0, recInodes, h0]
+      simp [syncInode, appendInode, createFile, fs0, emptyFs, recInodes, InodeCrash]
+    · simp [syncInode, appendInode, createFile, fs0, emptyFs, recInodes, h0]
   · rfl
 
 end SyncFs.Spec

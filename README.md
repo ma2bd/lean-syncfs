@@ -145,13 +145,16 @@ LEAN_ABORT_ON_NONLINEAR=1 lake test
 `lean-syncfs` ships an optional, zero-`sorry`, constructive (`propext` / `Quot.sound` only — zero `Classical.choice`) specification library under `SyncFs.Spec` (not imported by the `SyncFs` runtime module, so runtime binaries incur zero proof overhead):
 
 - **[`SyncFs.Spec.Contract`](https://ma2bd.github.io/lean-syncfs/SyncFs/Spec/Contract.html):** Abstract crash-recovery contracts (`AtomicWriteCrashSafe`, `AtomicWriteDurable`, `AtomicWriteRollback`, `WalAppendCrashSafe`, `WalAppendDurable`, `AtomicRenameCrashSafe`, `AtomicRenameDurable`) designed to be placed directly in the premises of downstream verified WAL, consensus, or KV recovery theorems.
-- **[`SyncFs.Spec.PosixModel`](https://ma2bd.github.io/lean-syncfs/SyncFs/Spec/PosixModel.html):** Adversarial POSIX page-cache + non-volatile disk crash model proving that the 6-step `atomicWriteFile` protocol, WAL `writeAllAndSync`, and `atomicRename` satisfy their contracts at every intermediate crash point and after return — plus three mechanized negative counterexamples proving that omitting `syncAll`, `syncDir`, or initial WAL `syncDir` breaks durability.
-- **[`SyncFs.Spec.Chunking`](https://ma2bd.github.io/lean-syncfs/SyncFs/Spec/Chunking.html):** Byte-for-byte preservation and POSIX precondition proofs (`1 ≤ iovcnt ≤ IOV_MAX`, non-empty slices, `totalBytes ≤ maxBytes`) for batched vectored `writev(2)` splitting across arbitrary `EINTR` retries and partial writes.
+- **[`SyncFs.Spec.PosixModel`](https://ma2bd.github.io/lean-syncfs/SyncFs/Spec/PosixModel.html):** Adversarial POSIX page-cache + **per-directory** non-volatile disk crash model proving that the 6-step `atomicWriteFile` protocol, WAL `writeAllAndSync`, and same-directory `atomicRename` satisfy their contracts at every intermediate crash point and preserve `CleanFs` — plus four mechanized negative counterexamples proving that omitting `syncAll`, omitting `syncDir`, syncing the wrong directory, or omitting initial WAL `syncDir` breaks durability.
+- **[`SyncFs.Spec.Chunking`](https://ma2bd.github.io/lean-syncfs/SyncFs/Spec/Chunking.html):** Byte-for-byte preservation, POSIX precondition safety (`1 ≤ iovcnt ≤ IOV_MAX`, non-empty slices, `totalBytes ≤ maxBytes`), and termination/non-vacuity existence proofs (`writevAllTrace_exists_for_schedule`) for batched vectored `writev(2)` splitting across arbitrary `EINTR` retries and partial writes.
+- **[`SyncFs.Spec.Composition`](https://ma2bd.github.io/lean-syncfs/SyncFs/Spec/Composition.html):** End-to-end composition of `Chunking` with `PosixModel` for `atomicWriteFilev` and `writevAllAndSync` (including mid-`writev` crash safety across partial batches), plus the multi-step `SyncTrace` refinement capstone (`syncTrace_refines_abstract`) and constructive non-vacuity witness (`syncTrace_nonvacuous`).
 
-Audit axioms locally with:
+Run the programmatic axiom + runtime TCB allowlist audit and standalone kernel check locally:
 
 ```sh
 lake env lean Tests/Audit.lean
+lake env leanchecker SyncFs
+lake env leanchecker SyncFs.Spec
 ```
 
 ## API Documentation (`doc-gen4` & GitHub Pages)
@@ -163,7 +166,7 @@ The API reference is automatically built with `doc-gen4` and published to GitHub
 - **Types (`SyncMode`, `SyncFile`):** [`SyncFs.Types`](https://ma2bd.github.io/lean-syncfs/SyncFs/Types.html)
 - **File & WAL operations:** [`SyncFs.File`](https://ma2bd.github.io/lean-syncfs/SyncFs/File.html)
 - **Directory sync & atomic replacement:** [`SyncFs.Atomic`](https://ma2bd.github.io/lean-syncfs/SyncFs/Atomic.html)
-- **Formal contracts & proofs:** [`SyncFs.Spec`](https://ma2bd.github.io/lean-syncfs/SyncFs/Spec.html) ([`Contract`](https://ma2bd.github.io/lean-syncfs/SyncFs/Spec/Contract.html), [`PosixModel`](https://ma2bd.github.io/lean-syncfs/SyncFs/Spec/PosixModel.html), [`Chunking`](https://ma2bd.github.io/lean-syncfs/SyncFs/Spec/Chunking.html))
+- **Formal contracts & proofs:** [`SyncFs.Spec`](https://ma2bd.github.io/lean-syncfs/SyncFs/Spec.html) ([`Contract`](https://ma2bd.github.io/lean-syncfs/SyncFs/Spec/Contract.html), [`PosixModel`](https://ma2bd.github.io/lean-syncfs/SyncFs/Spec/PosixModel.html), [`Chunking`](https://ma2bd.github.io/lean-syncfs/SyncFs/Spec/Chunking.html), [`Composition`](https://ma2bd.github.io/lean-syncfs/SyncFs/Spec/Composition.html))
 
 To build the documentation locally via the isolated [`docbuild/`](docbuild/lakefile.toml) project (keeping the main package free of external Lean dependencies):
 

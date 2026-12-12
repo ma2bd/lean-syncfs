@@ -345,4 +345,141 @@ theorem writevAllTrace_exact {maxIov maxBytes : Nat} {chunks : List Bytes} {emit
   | step _ hBatch _ ihRest =>
     rw [writevBatchTrace_exact hBatch, ihRest, takeBatch_flatten]
 
+private theorem advanceIovs_length_le (iovs : List Bytes) (w : Nat) :
+    (advanceIovs iovs w).length ≤ iovs.length := by
+  induction iovs generalizing w with
+  | nil => simp [advanceIovs]
+  | cons c rest ih =>
+    unfold advanceIovs
+    by_cases hw0 : w = 0
+    · subst hw0; simp
+    · simp only [beq_iff_eq, hw0, ↓reduceIte]
+      by_cases hlt : w < c.length
+      · simp [hlt]
+      · simp only [hlt, ↓reduceIte]
+        have h := ih (w - c.length)
+        simp; omega
+
+private theorem advanceIovs_valid_or_nil {maxIov maxBytes : Nat} {iovs : List Bytes} {n : Nat}
+    (hValid : ValidWritevBatch maxIov maxBytes iovs) (hn : 1 ≤ n) :
+    advanceIovs iovs n = [] ∨ ValidWritevBatch maxIov maxBytes (advanceIovs iovs n) := by
+  cases hNext : advanceIovs iovs n with
+  | nil => exact Or.inl rfl
+  | cons x xs =>
+    apply Or.inr
+    have hPos : 1 ≤ (x :: xs).length := by simp
+    have hLenLe : (x :: xs).length ≤ maxIov := by
+      have h1 := advanceIovs_length_le iovs n
+      rw [hNext] at h1
+      exact Nat.le_trans h1 hValid.2.1
+    have hAll : AllNonEmpty (x :: xs) := by
+      have h := advanceIovs_allNonEmpty hValid.2.2.1 n
+      rw [hNext] at h
+      exact h
+    have hBytesLe : (x :: xs).flatten.length ≤ maxBytes := by
+      have hNE : iovs ≠ [] := by
+        intro hNil
+        subst hNil
+        have := hValid.1
+        simp at this
+      have hProg := advanceIovs_progress hNE hValid.2.2.1 hn
+      rw [hNext] at hProg
+      exact Nat.le_trans (Nat.le_of_lt hProg) hValid.2.2.2
+    exact ⟨hPos, hLenLe, hAll, hBytesLe⟩
+
+/--
+**Theorem (Termination & Non-Vacuity of `WritevBatchTrace`).**
+
+For *any* bounded non-stalling partial-write schedule `sched` (`1 ≤ sched b ≤ b.flatten.length`),
+every valid batch admits a finite `WritevBatchTrace` emitting `iovs.flatten`.
+-/
+theorem writevBatchTrace_exists_for_schedule
+    {maxIov maxBytes : Nat} (sched : List Bytes → Nat)
+    (hSched : ∀ b, b ≠ [] → AllNonEmpty b → 1 ≤ sched b ∧ sched b ≤ b.flatten.length)
+    (iovs : List Bytes)
+    (hInit : iovs = [] ∨ ValidWritevBatch maxIov maxBytes iovs) :
+    WritevBatchTrace maxIov maxBytes iovs iovs.flatten := by
+  rcases hInit with rfl | hValid
+  · exact WritevBatchTrace.done
+  · have hNE : iovs ≠ [] := by
+      intro hNil; subst hNil; have := hValid.1; simp at this
+    have ⟨hGe1, hLe⟩ := hSched iovs hNE hValid.2.2.1
+    have hTerm : (advanceIovs iovs (sched iovs)).flatten.length < iovs.flatten.length :=
+      advanceIovs_progress hNE hValid.2.2.1 hGe1
+    have hNextValid := advanceIovs_valid_or_nil hValid hGe1
+    have hSub := writevBatchTrace_exists_for_schedule sched hSched (advanceIovs iovs (sched iovs)) hNextValid
+    have hTrace := WritevBatchTrace.partialWrite hValid hGe1 hLe hSub
+    rw [advanceIovs_flatten] at hTrace
+    exact hTrace
+termination_by iovs.flatten.length
+decreasing_by exact hTerm
+
+/--
+**Theorem (Termination & Non-Vacuity of `WritevAllTrace`).**
+
+For any `1 ≤ maxIov`, `1 ≤ maxBytes`, any input `chunks : List Bytes`, and any valid
+partial-write schedule `sched`, there exists a completed `WritevAllTrace` emitting
+`chunks.flatten`. This proves both termination and non-vacuity of the `writev` trace model.
+-/
+theorem writevAllTrace_exists_for_schedule
+    {maxIov maxBytes : Nat} (hIov : 1 ≤ maxIov) (hBytes : 1 ≤ maxBytes)
+    (sched : List Bytes → Nat)
+    (hSched : ∀ b, b ≠ [] → AllNonEmpty b → 1 ≤ sched b ∧ sched b ≤ b.flatten.length)
+    (chunks : List Bytes) :
+    WritevAllTrace maxIov maxBytes chunks chunks.flatten := by
+  by_cases hEmpty : chunks.flatten = []
+  · rw [hEmpty]
+    exact WritevAllTrace.empty hEmpty
+  · have hValid := takeBatch_valid hIov hBytes hEmpty
+    have hBatch := writevBatchTrace_exists_for_schedule sched hSched
+      (takeBatch maxIov maxBytes chunks).1 (Or.inr hValid)
+    have hBatchPos : 0 < (takeBatch maxIov maxBytes chunks).1.flatten.length := by
+      cases hB : (takeBatch maxIov maxBytes chunks).1 with
+      | nil =>
+        have := hValid.1
+        rw [hB] at this
+        simp at this
+      | cons c rest =>
+        have hc : c ≠ [] := hValid.2.2.1 c (by rw [hB]; exact List.mem_cons_self)
+        have hcl : 0 < c.length := by
+          cases c with
+          | nil => exact absurd rfl hc
+          | cons _ _ => simp
+        rw [List.flatten_cons, List.length_append]
+        omega
+    have hFlatEq := takeBatch_flatten maxIov maxBytes chunks
+    have hLenEq :
+        (takeBatch maxIov maxBytes chunks).1.flatten.length +
+          (takeBatch maxIov maxBytes chunks).2.flatten.length =
+        chunks.flatten.length := by
+      rw [← List.length_append, hFlatEq]
+    have hTerm : (takeBatch maxIov maxBytes chunks).2.flatten.length < chunks.flatten.length := by
+      omega
+    have hRest := writevAllTrace_exists_for_schedule hIov hBytes sched hSched
+      (takeBatch maxIov maxBytes chunks).2
+    have hStep := WritevAllTrace.step hEmpty hBatch hRest
+    rw [hFlatEq] at hStep
+    exact hStep
+termination_by chunks.flatten.length
+decreasing_by exact hTerm
+
+/-- Concrete constructive non-vacuity witness (e.g., adversarial 1-byte-at-a-time partial writes). -/
+theorem writevAllTrace_exists
+    {maxIov maxBytes : Nat} (hIov : 1 ≤ maxIov) (hBytes : 1 ≤ maxBytes)
+    (chunks : List Bytes) :
+    WritevAllTrace maxIov maxBytes chunks chunks.flatten :=
+  writevAllTrace_exists_for_schedule hIov hBytes (fun _ => 1) (by
+    intro b hNE hAll
+    refine ⟨Nat.le_refl 1, ?_⟩
+    cases b with
+    | nil => exact absurd rfl hNE
+    | cons c rest =>
+      have hc := hAll c List.mem_cons_self
+      have hcl : 0 < c.length := by
+        cases c with
+        | nil => exact absurd rfl hc
+        | cons _ _ => simp
+      rw [List.flatten_cons, List.length_append]
+      omega) chunks
+
 end SyncFs.Spec
