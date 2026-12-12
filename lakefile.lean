@@ -32,6 +32,15 @@ lean_lib SyncFs where
 lean_lib Tests where
   roots := #[`Tests]
 
+target c_fault_test.o pkg : System.FilePath := do
+  let oFile := pkg.buildDir / "c" / "c_fault_test.o"
+  let srcJob ← inputTextFile <| pkg.dir / "Tests" / "c_fault_test.c"
+  let weakArgs := #["-I", (← getLeanIncludeDir).toString]
+  let traceArgs := #["-std=c11", "-O2", "-fPIC", "-Wall", "-Wextra", "-Werror"]
+  let depTrace := computeTrace (TextFilePath.mk (pkg.dir / "c" / "syncfs.c"))
+  buildO oFile srcJob weakArgs traceArgs (extraDepTrace := depTrace)
+
 @[test_driver]
 lean_exe «syncfs-test» where
   root := `Tests.Main
+  moreLinkObjs := #[c_fault_test.o]

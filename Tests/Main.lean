@@ -9,6 +9,18 @@ Note: This root test file intentionally uses non-`module` syntax while importing
 
 open SyncFs
 
+@[extern "syncfs_test_file_mode"]
+private opaque testFileMode (path : @& System.FilePath) : IO UInt32
+
+@[extern "syncfs_test_get_umask"]
+private opaque testGetUmask : IO UInt32
+
+@[extern "syncfs_test_chdir"]
+private opaque testChdir (dir : @& System.FilePath) : IO Unit
+
+@[extern "syncfs_run_c_fault_tests"]
+private opaque runCFaultTests : IO Unit
+
 private def fail (msg : String) : IO α :=
   throw <| IO.userError s!"FAIL: {msg}"
 
@@ -409,6 +421,148 @@ private def testModuleCompat (dir : System.FilePath) : IO Unit := do
   let out ← Tests.moduleConsumerRoundtrip path payload
   assertByteArrayEq "module consumer roundtrip" out payload
 
+private def testPermissionsAndSyncFileFallbacks (dir : System.FilePath) : IO Unit := do
+  let sub := dir / "perms"
+  IO.FS.createDirAll sub
+  let um ← testGetUmask
+  let expected600 : UInt32 := (0o600 : UInt32) &&& (~~~um)
+
+  let pAppend := sub / "append_600.wal"
+  let f1 ← SyncFile.openAppend pAppend 0o600
+  f1.close
+  assertEq "openAppend mode 0o600" (← testFileMode pAppend) expected600
+
+  let pTrunc := sub / "trunc_600.wal"
+  let f2 ← SyncFile.openCreateTrunc pTrunc 0o600
+  f2.close
+  assertEq "openCreateTrunc mode 0o600" (← testFileMode pTrunc) expected600
+
+  let pRw := sub / "rw_600.wal"
+  let f3 ← SyncFile.openReadWrite pRw 0o600
+  f3.close
+  assertEq "openReadWrite mode 0o600" (← testFileMode pRw) expected600
+
+  -- syncFile on read-only (0o400) file
+  let pRo := sub / "readonly.bin"
+  IO.FS.writeBinFile pRo "ro-data".toUTF8
+  IO.setAccessRights pRo { user := { read := true } }
+  try
+    syncFile pRo .full
+    syncFile pRo .barrier
+  finally
+    IO.setAccessRights pRo { user := { read := true, write := true } }
+
+  -- syncFile on write-only (0o200) file (exercises O_RDONLY EACCES fallback)
+  let pWo := sub / "writeonly.bin"
+  IO.FS.writeBinFile pWo "wo-data".toUTF8
+  IO.setAccessRights pWo { user := { write := true } }
+  try
+    syncFile pWo .full
+  finally
+    IO.setAccessRights pWo { user := { read := true, write := true } }
+
+private def testOffTOverflowAndEmptyPwrite (dir : System.FilePath) : IO Unit := do
+  let path := dir / "overflow.dat"
+  let f ← SyncFile.openCreateTrunc path
+  try
+    f.writeAll "hello".toUTF8
+    -- Empty pwriteAll at valid offset is a clean no-op
+    f.pwriteAll 0 ByteArray.empty
+    assertByteArrayEq "empty pwriteAll preserves data" (← f.pread 0 10) "hello".toUTF8
+
+    -- Offsets >= 2^63 overflow signed 64-bit off_t and must return EINVAL
+    let hugeOff : UInt64 := (1 : UInt64) <<< 63
+    let isInvalidArg : IO.Error → Bool := fun | .invalidArgument .. => true | _ => false
+    expectError "pread off_t overflow" (f.pread hugeOff 16) isInvalidArg
+    expectError "pwriteAll off_t overflow" (f.pwriteAll hugeOff "x".toUTF8) isInvalidArg
+    expectError "pwriteAll empty off_t overflow" (f.pwriteAll hugeOff ByteArray.empty) isInvalidArg
+    expectError "truncate off_t overflow" (f.truncate hugeOff) isInvalidArg
+  finally
+    f.close
+
+private def testBareRelativePaths (dir : System.FilePath) : IO Unit := do
+  let sub := dir / "rel_cwd"
+  IO.FS.createDirAll sub
+  let origCwd ← IO.currentDir
+  testChdir sub
+  try
+    atomicWriteFile "bare.bin" "bare-payload".toUTF8 .full
+    assertByteArrayEq "bare atomicWriteFile" (← IO.FS.readBinFile "bare.bin") "bare-payload".toUTF8
+
+    atomicWriteFilev "bare_v.bin" #["bare-".toUTF8, "vec".toUTF8] .full
+    assertByteArrayEq "bare atomicWriteFilev" (← IO.FS.readBinFile "bare_v.bin") "bare-vec".toUTF8
+
+    atomicRename "bare.bin" "bare_renamed.bin" .full
+    assertByteArrayEq "bare atomicRename" (← IO.FS.readBinFile "bare_renamed.bin") "bare-payload".toUTF8
+    assertTrue "bare src removed" (!(← ("bare.bin" : System.FilePath).pathExists))
+
+    let names ← listDirNames "."
+    assertTrue "no stray temp files in bare cwd" (names.all fun n => !n.startsWith ".syncfs.")
+  finally
+    testChdir origCwd
+
+private def testConcurrentAtomicWriters (dir : System.FilePath) : IO Unit := do
+  let sub := dir / "concurrent"
+  IO.FS.createDirAll sub
+  let target := sub / "shared.bin"
+  let payloadLen : Nat := 4096
+
+  -- Every valid payload is 4096 copies of a single non-zero tag byte `tag`.
+  -- Any torn/interleaved write would show a wrong size or mixed bytes.
+  let mkUniform (tag : UInt8) : ByteArray := Id.run do
+    let mut ba := ByteArray.emptyWithCapacity payloadLen
+    for _ in [:payloadLen] do
+      ba := ba.push tag
+    return ba
+
+  atomicWriteFile target (mkUniform 0xFF) .full
+
+  let numWorkers := 6
+  let itersPerWorker := 20
+  let mut tasks : Array (Task (Except IO.Error Unit)) := #[]
+
+  for w in [:numWorkers] do
+    let t ← IO.asTask (prio := .dedicated) do
+      for i in [:itersPerWorker] do
+        let tag : UInt8 := ((w * itersPerWorker + i) % 250 + 1).toUInt8
+        if i % 2 == 0 then
+          atomicWriteFile target (mkUniform tag) .barrier
+        else
+          let half := payloadLen / 2
+          let mut p1 := ByteArray.emptyWithCapacity half
+          let mut p2 := ByteArray.emptyWithCapacity half
+          for _ in [:half] do
+            p1 := p1.push tag
+            p2 := p2.push tag
+          atomicWriteFilev target #[p1, p2] .barrier
+    tasks := tasks.push t
+
+  -- Concurrent reader verifying every observed snapshot is completely intact (never torn)
+  let readerTask ← IO.asTask (prio := .dedicated) do
+    for _ in [:120] do
+      let data ← IO.FS.readBinFile target
+      if data.size != payloadLen then
+        fail s!"concurrent reader observed torn size {data.size} (expected {payloadLen})"
+      let tag := data.get! 0
+      if tag == 0 then
+        fail "concurrent reader observed zero tag byte"
+      for j in [:payloadLen] do
+        if data.get! j != tag then
+          fail s!"concurrent reader observed torn byte at {j}: {data.get! j} != {tag}"
+
+  for t in tasks do
+    IO.ofExcept t.get
+  IO.ofExcept readerTask.get
+
+  -- Final file intact and zero stray temp files left in directory
+  let finalData ← IO.FS.readBinFile target
+  assertEq "concurrent final size" finalData.size payloadLen
+  let names ← listDirNames sub
+  assertEq "zero stray temps after concurrent writers" names #["shared.bin"]
+
+private def testCFaultInjection (_dir : System.FilePath) : IO Unit :=
+  runCFaultTests
+
 def main : IO UInt32 := do
   let tmpBase : System.FilePath := "/tmp"
   let pid ← IO.Process.getPID
@@ -428,7 +582,12 @@ def main : IO UInt32 := do
       ("FD leak regression + GC finalizer (2500+ FDs)", testFdLeakAndFinalizer),
       ("error handling (ENOENT, EISDIR, ENOTDIR, NUL)", testErrors),
       ("borrowed ByteArray linearity", testLinearity),
-      ("Lean 4.36 module consumer compatibility", testModuleCompat)
+      ("Lean 4.36 module consumer compatibility", testModuleCompat),
+      ("explicit file permissions + syncFile RO/WO fallbacks", testPermissionsAndSyncFileFallbacks),
+      ("off_t overflow rejection + empty pwriteAll", testOffTOverflowAndEmptyPwrite),
+      ("bare relative paths ('.' parent dir)", testBareRelativePaths),
+      ("concurrent atomicWriteFile/atomicWriteFilev contention", testConcurrentAtomicWriters),
+      ("C syscall fault-injection (EINTR, partial write/writev, close, fallbacks, cleanup)", testCFaultInjection)
     ]
 
     for (name, fn) in tests do

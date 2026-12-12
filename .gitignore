@@ -5,6 +5,7 @@
 *.ilean
 *.c
 !c/syncfs.c
+!Tests/c_fault_test.c
 *.o
 *.a
 *.so
