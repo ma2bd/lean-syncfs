@@ -1,6 +1,10 @@
 # `lean-syncfs`
 
+[![CI](https://github.com/ma2bd/lean-syncfs/actions/workflows/ci.yml/badge.svg)](https://github.com/ma2bd/lean-syncfs/actions/workflows/ci.yml)
+[![API Docs](https://github.com/ma2bd/lean-syncfs/actions/workflows/docs.yml/badge.svg)](https://ma2bd.github.io/lean-syncfs/)
+
 Minimal, crash-safe POSIX file, WAL, and directory durability for **Lean 4.36.0**.
+([API Documentation](https://ma2bd.github.io/lean-syncfs/))
 
 Lean 4's `Init.System.IO` exposes `IO.FS.Handle.flush` (`fflush(3)` to the OS page cache), not storage durability barriers (`fdatasync(2)`, macOS `F_FULLFSYNC`, or directory `fsync(2)`). `lean-syncfs` fills that exact gap with:
 
@@ -133,6 +137,19 @@ lake build
 lake test
 LEAN_ABORT_ON_NONLINEAR=1 lake test
 ```
+
+## API Documentation (`doc-gen4`)
+
+Documentation is built via the isolated [`docbuild/`](docbuild/lakefile.toml) project so the main
+package retains zero external Lean dependencies:
+
+```sh
+cd docbuild
+lake build SyncFs:docs
+```
+
+The generated static site is written to `docbuild/.lake/build/doc/` and published automatically
+to <https://ma2bd.github.io/lean-syncfs/> on pushes to `main`.
 
 ## Public API Overview
 
