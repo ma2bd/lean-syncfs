@@ -27,7 +27,7 @@ extern_lib libsyncfs pkg := do
 
 @[default_target]
 lean_lib SyncFs where
-  roots := #[`SyncFs]
+  roots := #[`SyncFs, `SyncFs.Spec]
 
 lean_lib Tests where
   roots := #[`Tests]

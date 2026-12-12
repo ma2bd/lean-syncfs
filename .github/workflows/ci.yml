@@ -38,6 +38,16 @@ jobs:
           LEAN_ABORT_ON_NONLINEAR: "1"
         run: lake test
 
+      - name: Run pure-axiom audit on SyncFs.Spec
+        run: |
+          set -euo pipefail
+          OUT=$(lake env lean Tests/Audit.lean)
+          echo "$OUT"
+          if echo "$OUT" | grep -E "sorryAx|Classical\.choice|ofReduceBool|trustCompiler"; then
+            echo "ERROR: disallowed axiom found in SyncFs.Spec"
+            exit 1
+          fi
+
       - name: Verify minimal binary footprint
         run: |
           set -euo pipefail
