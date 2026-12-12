@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build package with Lake
+        uses: leanprover/lean-action@v1
+        with:
+          build: true
+          test: false
+
+      - name: Run test suite
+        run: lake test
+
+      - name: Run test suite with linearity checks
+        env:
+          LEAN_ABORT_ON_NONLINEAR: "1"
+        run: lake test
+
+      - name: Verify minimal binary footprint
+        run: |
+          set -euo pipefail
+          ls -lh .lake/build/bin/syncfs-test .lake/build/lib/libsyncfs.a
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            otool -L .lake/build/bin/syncfs-test
+          else
+            ldd .lake/build/bin/syncfs-test
+          fi
+          if nm .lake/build/bin/syncfs-test | grep -E "initialize_(Lean|Std|Mathlib)|libLean"; then
+            echo "ERROR: unexpected Lean/Std/Mathlib module symbols found in test binary"
+            exit 1
+          fi
