@@ -94,6 +94,18 @@ def saveSnapshot (path : System.FilePath) (header body : ByteArray) : IO Unit :=
   SyncFs.atomicWriteFilev path #[header, body]
 ```
 
+### Optional inter-process directory locking
+
+```lean
+import SyncFs
+
+def runDaemon (dataDir : System.FilePath) : IO Unit :=
+  -- Acquires non-blocking exclusive flock(2) on `<dataDir>/LOCK` (never unlinked);
+  -- automatically released on exit or process crash.
+  SyncFs.withDirLock dataDir do
+    ...
+```
+
 ---
 
 ## Importing in Downstream Repos
@@ -172,6 +184,7 @@ The API reference is automatically built with `doc-gen4` and published to GitHub
 - **Types (`SyncMode`, `SyncFile`):** [`SyncFs.Types`](https://ma2bd.github.io/lean-syncfs/SyncFs/Types.html)
 - **File & WAL operations:** [`SyncFs.File`](https://ma2bd.github.io/lean-syncfs/SyncFs/File.html)
 - **Directory sync & atomic replacement:** [`SyncFs.Atomic`](https://ma2bd.github.io/lean-syncfs/SyncFs/Atomic.html)
+- **Optional directory locking:** [`SyncFs.Lock`](https://ma2bd.github.io/lean-syncfs/SyncFs/Lock.html)
 - **Formal contracts & proofs:** [`SyncFs.Spec`](https://ma2bd.github.io/lean-syncfs/SyncFs/Spec.html) ([`Contract`](https://ma2bd.github.io/lean-syncfs/SyncFs/Spec/Contract.html), [`PosixModel`](https://ma2bd.github.io/lean-syncfs/SyncFs/Spec/PosixModel.html), [`Chunking`](https://ma2bd.github.io/lean-syncfs/SyncFs/Spec/Chunking.html), [`Composition`](https://ma2bd.github.io/lean-syncfs/SyncFs/Spec/Composition.html))
 
 To build the documentation locally via the isolated [`docbuild/`](docbuild/lakefile.toml) project (keeping the main package free of external Lean dependencies):
@@ -191,9 +204,11 @@ The generated static site is written to `docbuild/.lake/build/doc/`.
   - `writeAll`, `writevAll`, `syncData`, `syncAll`
   - `writeAllAndSync`, `writevAllAndSync`
   - `pread`, `pwriteAll`, `size`, `truncate`
-  - `close`, `withAppend`, `withReadWriteAppend`, `withReadWrite`, `withCreateTrunc`, `withReadOnly`
+  - `close`, `lock`, `tryLock`, `unlock`
+  - `withAppend`, `withReadWriteAppend`, `withReadWrite`, `withCreateTrunc`, `withReadOnly`
 - `SyncFs.syncFile`, `SyncFs.syncDir`
 - `SyncFs.atomicRename`, `SyncFs.atomicWriteFile`, `SyncFs.atomicWriteFilev`
+- `SyncFs.DirLock.{tryAcquire, acquire, acquireBlocking, release}`, `SyncFs.withDirLock`
 
 ## License
 

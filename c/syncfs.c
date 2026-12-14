@@ -41,6 +41,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/uio.h>
@@ -655,6 +656,52 @@ LEAN_EXPORT lean_obj_res syncfs_close(b_lean_obj_arg file_obj) {
     /* Mark closed before calling close(2) so a failed close is never retried. */
     f->fd = -1;
     if (close(fd) != 0) {
+        return syncfs_mk_errno(errno, NULL);
+    }
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+static int syncfs_flock_retry(int fd, int op) {
+    int rc;
+    do {
+        rc = flock(fd, op);
+    } while (rc < 0 && errno == EINTR);
+    return rc;
+}
+
+LEAN_EXPORT lean_obj_res syncfs_lock(b_lean_obj_arg file_obj, uint8_t exclusive) {
+    int fd;
+    if (!syncfs_extract_fd(file_obj, &fd)) {
+        return syncfs_mk_errno(EBADF, NULL);
+    }
+    int op = exclusive ? LOCK_EX : LOCK_SH;
+    if (syncfs_flock_retry(fd, op) != 0) {
+        return syncfs_mk_errno(errno, NULL);
+    }
+    return lean_io_result_mk_ok(lean_box(0));
+}
+
+LEAN_EXPORT lean_obj_res syncfs_try_lock(b_lean_obj_arg file_obj, uint8_t exclusive) {
+    int fd;
+    if (!syncfs_extract_fd(file_obj, &fd)) {
+        return syncfs_mk_errno(EBADF, NULL);
+    }
+    int op = (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB;
+    if (syncfs_flock_retry(fd, op) != 0) {
+        if (errno == EWOULDBLOCK || errno == EAGAIN) {
+            return lean_io_result_mk_ok(lean_box(0)); /* Bool.false */
+        }
+        return syncfs_mk_errno(errno, NULL);
+    }
+    return lean_io_result_mk_ok(lean_box(1)); /* Bool.true */
+}
+
+LEAN_EXPORT lean_obj_res syncfs_unlock(b_lean_obj_arg file_obj) {
+    int fd;
+    if (!syncfs_extract_fd(file_obj, &fd)) {
+        return syncfs_mk_errno(EBADF, NULL);
+    }
+    if (syncfs_flock_retry(fd, LOCK_UN) != 0) {
         return syncfs_mk_errno(errno, NULL);
     }
     return lean_io_result_mk_ok(lean_box(0));

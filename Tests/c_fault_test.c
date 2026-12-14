@@ -29,6 +29,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/uio.h>
@@ -92,6 +93,8 @@ typedef struct {
     int ftruncate_calls;
     int fstat_calls;
     int close_calls;
+    int flock_calls;
+    int last_flock_op;
     int rename_calls;
     int unlink_calls;
 
@@ -151,6 +154,8 @@ typedef struct {
 
     int close_fail_errno;       /* fails next close, clobbers errno if clobber set */
     int close_clobber_errno;    /* if non-zero, sets errno even when close succeeds/fails during cleanup */
+    int flock_eintr_rem;
+    int flock_fail_errno;
     int unlink_clobber_errno;   /* simulates unlink failing and clobbering errno */
     int rename_fail_errno;
 } mock_state_t;
@@ -466,6 +471,22 @@ static int mock_close(int fd) {
     return 0;
 }
 
+static int mock_flock(int fd, int op) {
+    (void)fd;
+    g_mock.flock_calls++;
+    g_mock.last_flock_op = op;
+    if (g_mock.flock_eintr_rem > 0) {
+        g_mock.flock_eintr_rem--;
+        errno = EINTR;
+        return -1;
+    }
+    if (g_mock.flock_fail_errno != 0) {
+        errno = g_mock.flock_fail_errno;
+        return -1;
+    }
+    return 0;
+}
+
 static int mock_rename(const char * oldpath, const char * newpath) {
     g_mock.rename_calls++;
     snprintf(g_mock.last_rename_src, sizeof(g_mock.last_rename_src), "%s", oldpath);
@@ -506,6 +527,7 @@ static int mock_unlink(const char * path) {
 #define ftruncate mock_ftruncate
 #define fstat mock_fstat
 #define close mock_close
+#define flock mock_flock
 #define rename mock_rename
 #define unlink mock_unlink
 
@@ -529,6 +551,7 @@ static int mock_unlink(const char * path) {
 #undef ftruncate
 #undef fstat
 #undef close
+#undef flock
 #undef rename
 #undef unlink
 
@@ -1021,6 +1044,56 @@ static bool test_atomic_write_faults_and_cleanup(void) {
     return true;
 }
 
+/* 8. flock: EINTR retry, EWOULDBLOCK/EAGAIN -> false, EIO -> error, flags */
+static bool test_flock_faults(void) {
+    mock_reset();
+    lean_obj_res path = lean_mk_string("/mock/LOCK");
+    lean_obj_res fh = lean_io_result_take_value(syncfs_open_read_write(path, 0644));
+
+    /* Blocking lock retries EINTR and passes LOCK_EX / LOCK_SH */
+    g_mock.flock_eintr_rem = 2;
+    CHECK(expect_io_ok(syncfs_lock(fh, 1)), "lock(exclusive) EINTR retry failed");
+    CHECK(g_mock.flock_calls == 3 && g_mock.last_flock_op == LOCK_EX, "expected 3 calls with LOCK_EX");
+
+    CHECK(expect_io_ok(syncfs_lock(fh, 0)), "lock(shared) failed");
+    CHECK(g_mock.last_flock_op == LOCK_SH, "expected LOCK_SH");
+
+    /* tryLock succeeds -> Bool.true (unboxed 1) */
+    g_mock.flock_eintr_rem = 1;
+    lean_obj_res r_ok = syncfs_try_lock(fh, 1);
+    CHECK(lean_io_result_is_ok(r_ok), "tryLock ok failed");
+    CHECK(lean_unbox(lean_io_result_get_value(r_ok)) == 1, "tryLock should return true");
+    CHECK(g_mock.last_flock_op == (LOCK_EX | LOCK_NB), "expected LOCK_EX|LOCK_NB");
+    lean_dec(r_ok);
+
+    /* tryLock contention (EWOULDBLOCK) -> Bool.false (unboxed 0), NOT an error */
+    g_mock.flock_fail_errno = EWOULDBLOCK;
+    lean_obj_res r_busy = syncfs_try_lock(fh, 1);
+    CHECK(lean_io_result_is_ok(r_busy), "tryLock EWOULDBLOCK must return ok false");
+    CHECK(lean_unbox(lean_io_result_get_value(r_busy)) == 0, "tryLock EWOULDBLOCK must return false");
+    lean_dec(r_busy);
+
+    /* tryLock real error (EIO) -> IO.Error */
+    g_mock.flock_fail_errno = EIO;
+    CHECK(expect_io_errno_tag(syncfs_try_lock(fh, 1), EIO, NULL), "tryLock EIO must throw");
+    g_mock.flock_fail_errno = 0;
+
+    /* unlock retries EINTR and passes LOCK_UN */
+    g_mock.flock_eintr_rem = 1;
+    CHECK(expect_io_ok(syncfs_unlock(fh)), "unlock EINTR retry failed");
+    CHECK(g_mock.last_flock_op == LOCK_UN, "expected LOCK_UN");
+
+    /* Closed handle returns EBADF */
+    CHECK(expect_io_ok(syncfs_close(fh)), "close failed");
+    CHECK(expect_io_errno_tag(syncfs_lock(fh, 1), EBADF, NULL), "lock after close must return EBADF");
+    CHECK(expect_io_errno_tag(syncfs_try_lock(fh, 1), EBADF, NULL), "tryLock after close must return EBADF");
+    CHECK(expect_io_errno_tag(syncfs_unlock(fh), EBADF, NULL), "unlock after close must return EBADF");
+
+    lean_dec(fh);
+    lean_dec(path);
+    return true;
+}
+
 LEAN_EXPORT lean_obj_res syncfs_run_c_fault_tests(void) {
     if (!test_eintr_and_partial_write() ||
         !test_partial_writev_and_eintr() ||
@@ -1028,7 +1101,8 @@ LEAN_EXPORT lean_obj_res syncfs_run_c_fault_tests(void) {
         !test_close_no_retry_and_error_surface() ||
         !test_platform_sync_barriers() ||
         !test_sync_file_fallbacks() ||
-        !test_atomic_write_faults_and_cleanup()) {
+        !test_atomic_write_faults_and_cleanup() ||
+        !test_flock_faults()) {
         return lean_io_result_mk_error(lean_mk_io_user_error(lean_mk_string(g_fail_msg)));
     }
     return lean_io_result_mk_ok(lean_box(0));

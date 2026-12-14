@@ -325,6 +325,9 @@ private def testCloseAndUseAfterClose (dir : System.FilePath) : IO Unit := do
   expectError "pwriteAll after close" (f.pwriteAll 0 "x".toUTF8) isErr
   expectError "size after close" f.size isErr
   expectError "truncate after close" (f.truncate 0) isErr
+  expectError "lock after close" (f.lock true) isErr
+  expectError "tryLock after close" (f.tryLock true) isErr
+  expectError "unlock after close" f.unlock isErr
 
   -- withAppend closes even on exception
   expectError "withAppend exception propagation"
@@ -634,6 +637,63 @@ private def testReadWriteAppendAndReadOnly (dir : System.FilePath) : IO Unit := 
     f.syncData .full
   assertByteArrayEq "withReadWrite pwriteAll" (← IO.FS.readBinFile walPath) "HDR|rec1|rec2|rec3|".toUTF8
 
+private def testDirLockAndFlock (dir : System.FilePath) : IO Unit := do
+  let sub := dir / "locks"
+  IO.FS.createDirAll sub
+
+  -- Low-level shared vs exclusive flock on two independent SyncFile handles
+  let fpath := sub / "data.wal"
+  let f1 ← SyncFile.openReadWrite fpath
+  let f2 ← SyncFile.openReadWrite fpath
+  try
+    assertEq "f1 shared lock" (← f1.tryLock (exclusive := false)) true
+    assertEq "f2 shared lock compatible" (← f2.tryLock (exclusive := false)) true
+    assertEq "f2 exclusive blocked by f1 shared" (← f2.tryLock (exclusive := true)) false
+    f1.unlock
+    assertEq "f2 exclusive succeeds after f1 unlock" (← f2.tryLock (exclusive := true)) true
+    assertEq "f1 shared blocked by f2 exclusive" (← f1.tryLock (exclusive := false)) false
+    f2.unlock
+  finally
+    f1.close
+    f2.close
+
+  -- DirLock non-blocking contention, idempotent release, and sentinel file preservation
+  let some l1 ← DirLock.tryAcquire sub
+    | fail "DirLock.tryAcquire unexpectedly returned none"
+  assertEq "DirLock path" l1.path (sub / "LOCK")
+  assertTrue "second tryAcquire returns none while locked" (← DirLock.tryAcquire sub).isNone
+  expectError "DirLock.acquire fails fast while locked"
+    (DirLock.acquire sub)
+    (fun _ => true)
+
+  -- Blocking acquire from a background task unblocks when l1 releases
+  let waiter ← IO.asTask (prio := .dedicated) do
+    let l2 ← DirLock.acquireBlocking sub
+    l2.release
+  IO.sleep 30
+  l1.release
+  l1.release -- idempotent release
+  IO.ofExcept waiter.get
+
+  -- Sentinel file MUST remain in directory (never unlinked!)
+  assertTrue "LOCK sentinel preserved after release" (← (sub / "LOCK").pathExists)
+
+  -- withDirLock: normal execution, nested contention fails, and exception propagation releases lock
+  let v ← withDirLock sub do
+    assertTrue "nested tryAcquire blocked inside withDirLock" (← DirLock.tryAcquire sub).isNone
+    return (42 : Nat)
+  assertEq "withDirLock return value" v 42
+
+  expectError "withDirLock exception propagation"
+    (withDirLock (α := Unit) sub do
+      throw <| IO.userError "lock-body-boom")
+    fun | .userError "lock-body-boom" => true | _ => false
+
+  -- After exception, lock is cleanly released and immediately re-acquirable
+  let some l3 ← DirLock.tryAcquire sub
+    | fail "DirLock was not released after withDirLock exception"
+  l3.release
+
 private def testCFaultInjection (_dir : System.FilePath) : IO Unit :=
   runCFaultTests
 
@@ -662,6 +722,7 @@ def main : IO UInt32 := do
       ("bare relative paths ('.' parent dir)", testBareRelativePaths),
       ("concurrent atomicWriteFile/atomicWriteFilev contention", testConcurrentAtomicWriters),
       ("openReadWriteAppend / openReadOnly / pwrite O_APPEND guard / with* helpers", testReadWriteAppendAndReadOnly),
+      ("DirLock / withDirLock / SyncFile flock (shared, exclusive, blocking)", testDirLockAndFlock),
       ("C syscall fault-injection (EINTR, partial write/writev, close, fallbacks, cleanup)", testCFaultInjection)
     ]
 

@@ -46,6 +46,9 @@ private def expectedExterns : NameSet :=
     |>.insert `SyncFs.SyncFile.size
     |>.insert `SyncFs.SyncFile.truncate
     |>.insert `SyncFs.SyncFile.close
+    |>.insert `SyncFs.SyncFile.lock
+    |>.insert `SyncFs.SyncFile.tryLock
+    |>.insert `SyncFs.SyncFile.unlock
     |>.insert `SyncFs.syncFile
     |>.insert `SyncFs.syncDir
     |>.insert `SyncFs.atomicRename

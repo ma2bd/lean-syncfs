@@ -149,6 +149,27 @@ closed `SyncFile` returns a clean `IO.Error` (`EBADF`). Does not retry `close(2)
 @[extern "syncfs_close"]
 opaque close (f : @& SyncFile) : IO Unit
 
+/--
+Acquire an advisory `flock(2)` lock on `f` (`LOCK_EX` if `exclusive = true`, else `LOCK_SH`),
+blocking until available and retrying `EINTR`. Automatically released by the OS kernel when
+`f` is closed or if the owning process crashes.
+-/
+@[extern "syncfs_lock"]
+opaque lock (f : @& SyncFile) (exclusive : Bool := true) : IO Unit
+
+/--
+Non-blocking advisory `flock(2)` lock attempt (`LOCK_EX | LOCK_NB` or `LOCK_SH | LOCK_NB`),
+retrying `EINTR`. Returns `true` if acquired, `false` if already held (`EWOULDBLOCK`/`EAGAIN`).
+-/
+@[extern "syncfs_try_lock"]
+opaque tryLock (f : @& SyncFile) (exclusive : Bool := true) : IO Bool
+
+/--
+Release any advisory `flock(2)` lock held on `f` (`LOCK_UN`), retrying `EINTR`.
+-/
+@[extern "syncfs_unlock"]
+opaque unlock (f : @& SyncFile) : IO Unit
+
 private def withHandle (openAct : IO SyncFile) (k : SyncFile → IO α) : IO α := do
   let f ← openAct
   let res : Except IO.Error α ←
