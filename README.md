@@ -25,7 +25,7 @@ Lean 4's `Init.System.IO` exposes `IO.FS.Handle.flush` (`fflush(3)` to the OS pa
 | `SyncFile.syncData` / `writeAllAndSync` / `writevAllAndSync` | `.full` (default) | `fdatasync(2)` | `fcntl(fd, F_FULLFSYNC)` (fallback to `fsync(2)` **only** on `ENOTSUP`, `EINVAL`, `ENOTTY`) |
 | `SyncFile.syncAll` / `syncFile` | `.full` (default) | `fsync(2)` | `fcntl(fd, F_FULLFSYNC)` (same fallback) |
 | `syncDir` | `.full` (default) | `open(..., O_RDONLY \| O_DIRECTORY \| O_CLOEXEC)` → `fsync(2)` → `close(2)` | `open(..., O_RDONLY \| O_DIRECTORY \| O_CLOEXEC)` → `fcntl(fd, F_FULLFSYNC)` (same fallback) → `close(2)` |
-| Any sync | `.barrier` | `fdatasync(2)` (`syncData`) / `fsync(2)` (`syncAll`, `syncFile`, `syncDir`) | `fcntl(fd, F_BARRIERFSYNC)` if defined (same fallback to `fsync(2)`), else `fsync(2)` |
+| Any sync | `.barrier` | `fdatasync(2)` (`syncData`) / `fsync(2)` (`syncAll`, `syncFile`, `syncDir`) | `fcntl(fd, F_BARRIERFSYNC)` if defined (same fallback to `fsync(2)`), else `fsync(2)` *(ordering only — **not** power-loss durable on macOS)* |
 | Any sync | `.none` | No-op (benchmarks / ephemeral tests only) | No-op (benchmarks / ephemeral tests only) |
 
 ### Why macOS uses `F_FULLFSYNC` by default
@@ -150,10 +150,10 @@ LEAN_ABORT_ON_NONLINEAR=1 lake test
 
 `lean-syncfs` ships an optional, zero-`sorry`, constructive (`propext` / `Quot.sound` only — zero `Classical.choice`) specification library under `SyncFs.Spec` (not imported by the `SyncFs` runtime module, so runtime binaries incur zero proof overhead):
 
-- **[`SyncFs.Spec.Contract`](https://ma2bd.github.io/lean-syncfs/SyncFs/Spec/Contract.html):** Abstract crash-recovery contracts (`AtomicWriteCrashSafe`, `AtomicWriteDurable`, `AtomicWriteRollback`, `WalAppendCrashSafe`, `WalAppendDurable`, `AtomicRenameCrashSafe`, `AtomicRenameDurable`) designed to be placed directly in the premises of downstream verified WAL, consensus, or KV recovery theorems.
-- **[`SyncFs.Spec.PosixModel`](https://ma2bd.github.io/lean-syncfs/SyncFs/Spec/PosixModel.html):** Adversarial POSIX page-cache + **per-directory** non-volatile disk crash model proving that the 6-step `atomicWriteFile` protocol, WAL `writeAllAndSync`, and same-directory `atomicRename` satisfy their contracts at every intermediate crash point and preserve `CleanFs` — plus four mechanized negative counterexamples proving that omitting `syncAll`, omitting `syncDir`, syncing the wrong directory, or omitting initial WAL `syncDir` breaks durability.
+- **[`SyncFs.Spec.Contract`](https://ma2bd.github.io/lean-syncfs/SyncFs/Spec/Contract.html):** Abstract crash-recovery contracts under `SyncMode.full` (`AtomicWriteCrashSafe`, `AtomicWriteDurable`, `AtomicWriteRollback`, `WalAppendCrashSafe`, `WalAppendDurable`, `WalTruncateCrashSafe`, `WalTruncateDurable`, `AtomicRenameCrashSafe`, `AtomicRenameDurable`) designed to be placed directly in the premises of downstream verified WAL, consensus, or KV recovery theorems. `WalAppendCrashSafe` models faithful POSIX unsynced-append semantics (previously synced prefix strictly intact, arbitrary dirty/zeroed tail), requiring checksum validation on replay.
+- **[`SyncFs.Spec.PosixModel`](https://ma2bd.github.io/lean-syncfs/SyncFs/Spec/PosixModel.html):** Adversarial POSIX page-cache + **per-directory** non-volatile disk crash model proving that the 6-step `atomicWriteFile` protocol, WAL `writeAllAndSync`, WAL recovery `truncate` + `syncAll`, and same-/cross-directory `atomicRename` satisfy their contracts and preserve `CleanFs` — plus five mechanized negative counterexamples proving that omitting `syncAll`, omitting `syncDir`, syncing the wrong directory, omitting initial WAL `syncDir`, or omitting `syncAll` after `truncate` breaks durability.
 - **[`SyncFs.Spec.Chunking`](https://ma2bd.github.io/lean-syncfs/SyncFs/Spec/Chunking.html):** Byte-for-byte preservation, POSIX precondition safety (`1 ≤ iovcnt ≤ IOV_MAX`, non-empty slices, `totalBytes ≤ maxBytes`), and termination/non-vacuity existence proofs (`writevAllTrace_exists_for_schedule`) for batched vectored `writev(2)` splitting across arbitrary `EINTR` retries and partial writes.
-- **[`SyncFs.Spec.Composition`](https://ma2bd.github.io/lean-syncfs/SyncFs/Spec/Composition.html):** End-to-end composition of `Chunking` with `PosixModel` for `atomicWriteFilev` and `writevAllAndSync` (including mid-`writev` crash safety across partial batches), plus the multi-step `SyncTrace` refinement capstone (`syncTrace_refines_abstract`) and constructive non-vacuity witness (`syncTrace_nonvacuous`).
+- **[`SyncFs.Spec.Composition`](https://ma2bd.github.io/lean-syncfs/SyncFs/Spec/Composition.html):** End-to-end composition of `Chunking` with `PosixModel` for `atomicWriteFilev` and `writevAllAndSync` (including mid-`writev` crash safety), plus the multi-step `SyncTrace` refinement capstone (`syncTrace_refines_abstract`) across `atomicWriteFilev`, `writevAllAndSync`, `walTruncate`, and `atomicRename`, backed by constructive witness `syncTrace_nonvacuous`.
 
 Run the programmatic axiom + runtime TCB allowlist audit and standalone kernel check locally:
 
@@ -187,11 +187,11 @@ The generated static site is written to `docbuild/.lake/build/doc/`.
 
 - `SyncFs.SyncMode` — `.full` (default), `.barrier`, `.none`
 - `SyncFs.SyncFile`:
-  - `openAppend`, `openCreateTrunc`, `openReadWrite`
+  - `openAppend`, `openReadWriteAppend`, `openCreateTrunc`, `openReadWrite`, `openReadOnly`
   - `writeAll`, `writevAll`, `syncData`, `syncAll`
   - `writeAllAndSync`, `writevAllAndSync`
   - `pread`, `pwriteAll`, `size`, `truncate`
-  - `close`, `withAppend`
+  - `close`, `withAppend`, `withReadWriteAppend`, `withReadWrite`, `withCreateTrunc`, `withReadOnly`
 - `SyncFs.syncFile`, `SyncFs.syncDir`
 - `SyncFs.atomicRename`, `SyncFs.atomicWriteFile`, `SyncFs.atomicWriteFilev`
 

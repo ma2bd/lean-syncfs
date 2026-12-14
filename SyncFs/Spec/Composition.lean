@@ -80,23 +80,20 @@ theorem atomicWriteFilev_durable
 /--
 **Theorem (`writevAllAndSync` Mid-Write Crash Safety Across Partial Batches).**
 
-If power fails after *any* prefix `emittedPrefix <+: chunks.flatten` of `writev(2)` batches
-and partial writes has been handed to the kernel (before `syncData`), the WAL still
-recovers to `some (oldBytes ++ p)` for some prefix `p <+: chunks.flatten`.
+If power fails after *any* partial `writev(2)` batch `emittedPrefix` has been handed to the
+kernel (before `syncData`), every previously synced byte in `st0.durable` remains intact
+(`WalAppendCrashSafe`: `∃ tail, rec wal = some (oldBytes ++ tail)`).
 -/
 theorem writevAllAndSync_midWrite_crashSafe
     {fs0 : PosixFs} {wal : Path} {ino : InodeId} {st0 : InodeState}
-    {chunks : List Bytes} {emittedPrefix : Bytes} {rec : DiskView}
+    {emittedPrefix : Bytes} {rec : DiskView}
     (hClean : CleanFs fs0)
     (hWalDir : fs0.durDir wal = some ino)
     (hWalIno : fs0.inodes ino = some st0)
     (hNoAlias : ∀ q, q ≠ wal → fs0.durDir q ≠ some ino)
-    (hPref : emittedPrefix <+: chunks.flatten)
     (hCrash : PosixCrash (appendInode fs0 ino emittedPrefix) rec) :
-    WalAppendCrashSafe (durableDisk fs0) wal st0.durable chunks.flatten rec := by
-  obtain ⟨⟨p, hpPref, hpRec⟩, hFrame⟩ :=
-    walAppend_crashSafe hClean hWalDir hWalIno hNoAlias hCrash
-  exact ⟨⟨p, List.IsPrefix.trans hpPref hPref, hpRec⟩, hFrame⟩
+    WalAppendCrashSafe (durableDisk fs0) wal st0.durable rec :=
+  walAppend_crashSafe hClean hWalDir hWalIno hNoAlias hCrash
 
 /--
 **Theorem (`writevAllAndSync` Post-Return Durability).**
@@ -130,14 +127,19 @@ theorem writevAllAndSync_durable
 @[expose] def diskAppend (d : DiskView) (wal : Path) (bs : Bytes) : DiskView :=
   fun p => if p = wal then (d wal).map (· ++ bs) else d p
 
+/-- Pure abstract disk update: truncate existing file `wal` to `newLen` bytes. -/
+@[expose] def diskTruncate (d : DiskView) (wal : Path) (newLen : Nat) : DiskView :=
+  fun p => if p = wal then (d wal).map (·.take newLen) else d p
+
 /-- Pure abstract disk update: rename `src` to `dst` (`dst := d src`, `src := none`). -/
 @[expose] def diskRename (d : DiskView) (src dst : Path) : DiskView :=
   fun p => if p = dst then d src else if p = src then none else d p
 
 /--
 Multi-step execution relation `SyncTrace parentOf maxIov maxBytes fs0 fsFinal abs0 absFinal`:
-links an arbitrary sequence of `atomicWriteFilev`, `writevAllAndSync`, and same-directory
-`atomicRename` operations in `PosixFs` to the corresponding pure `DiskView` state machine.
+links an arbitrary sequence of `atomicWriteFilev`, `writevAllAndSync`, `walTruncate`,
+and `atomicRename` (same- or cross-directory) operations in `PosixFs` to the corresponding
+pure `DiskView` state machine.
 -/
 inductive SyncTrace (parentOf : Path → Path) (maxIov maxBytes : Nat) :
     PosixFs → PosixFs → DiskView → DiskView → Prop where
@@ -167,15 +169,24 @@ inductive SyncTrace (parentOf : Path → Path) (maxIov maxBytes : Nat) :
       SyncTrace parentOf maxIov maxBytes
         fs0 (syncInode (appendInode fs1 ino emitted) ino)
         abs0 (diskAppend abs1 wal chunks.flatten)
+  | stepWalTruncate {fs0 fs1 : PosixFs} {abs0 abs1 : DiskView}
+      {wal : Path} {ino : InodeId} {st : InodeState} {newLen : Nat} :
+      SyncTrace parentOf maxIov maxBytes fs0 fs1 abs0 abs1 →
+      fs1.durDir wal = some ino →
+      fs1.inodes ino = some st →
+      (∀ q, q ≠ wal → fs1.durDir q ≠ some ino) →
+      SyncTrace parentOf maxIov maxBytes
+        fs0 (syncInode (truncateInode fs1 ino newLen) ino)
+        abs0 (diskTruncate abs1 wal newLen)
   | stepAtomicRename {fs0 fs1 : PosixFs} {abs0 abs1 : DiskView}
       {src dst : Path} {ino : InodeId} {st : InodeState} :
       SyncTrace parentOf maxIov maxBytes fs0 fs1 abs0 abs1 →
       fs1.durDir src = some ino →
       fs1.inodes ino = some st →
       src ≠ dst →
-      parentOf src = parentOf dst →
       SyncTrace parentOf maxIov maxBytes
-        fs0 (syncDirFs parentOf (parentOf dst) (renamePath fs1 src dst))
+        fs0 (syncDirFs parentOf (parentOf src)
+              (syncDirFs parentOf (parentOf dst) (renamePath fs1 src dst)))
         abs0 (diskRename abs1 src dst)
 
 /--
@@ -233,16 +244,33 @@ theorem syncTrace_refines_abstract
       simp [durableDisk, hWalDir, hWalIno]
     · simp only [hpW, ↓reduceIte]
       rw [hFrame p hpW, hAbs1 p]
-  | @stepAtomicRename fs1 _ abs1 src dst ino st _
-      hSrcDir hSrcIno hNe hSameDir ih =>
+  | @stepWalTruncate fs1 _ abs1 wal ino st newLen _
+      hWalDir hWalIno hNoAlias ih =>
     obtain ⟨hClean1, hRec1⟩ := ih
-    have hClean2 := atomicRename_preserves_clean (parentOf := parentOf)
-      (src := src) (dst := dst) hClean1 hSameDir
+    have hClean2 := walTruncate_preserves_clean (ino := ino) (newLen := newLen) hClean1
+    have hAbs1 : ∀ p, durableDisk fs1 p = abs1 p :=
+      fun p => hRec1 (durableDisk fs1) (cleanFs_crash_exists hClean1) p
+    refine ⟨hClean2, fun rec hCrash p => ?_⟩
+    obtain ⟨hW, hFrame⟩ :=
+      walTruncate_durable hClean1 hWalDir hWalIno hNoAlias hCrash
+    unfold diskTruncate
+    by_cases hpW : p = wal
+    · subst hpW
+      simp only [↓reduceIte]
+      rw [hW, ← hAbs1 p]
+      simp [durableDisk, hWalDir, hWalIno]
+    · simp only [hpW, ↓reduceIte]
+      rw [hFrame p hpW, hAbs1 p]
+  | @stepAtomicRename fs1 _ abs1 src dst ino st _
+      hSrcDir hSrcIno hNe ih =>
+    obtain ⟨hClean1, hRec1⟩ := ih
+    have hClean2 := atomicRenameCrossDir_preserves_clean (parentOf := parentOf)
+      (src := src) (dst := dst) hClean1
     have hAbs1 : ∀ p, durableDisk fs1 p = abs1 p :=
       fun p => hRec1 (durableDisk fs1) (cleanFs_crash_exists hClean1) p
     refine ⟨hClean2, fun rec hCrash p => ?_⟩
     obtain ⟨hD, hS, hFrame⟩ :=
-      atomicRename_durable hClean1 hSrcDir hSrcIno hNe hSameDir hCrash
+      atomicRenameCrossDir_durable hClean1 hSrcDir hSrcIno hNe hCrash
     unfold diskRename
     by_cases hpD : p = dst
     · subst hpD
@@ -257,14 +285,14 @@ theorem syncTrace_refines_abstract
         rw [hFrame p hpS hpD, hAbs1 p]
 
 /--
-**Non-Vacuity Witness:** Constructively inhabits a full 3-step `SyncTrace`
-(`atomicWriteFilev` → `atomicRename` → `writevAllAndSync`) starting from `emptyFs`,
-confirming the multi-step capstone specification is non-vacuous and composable.
+**Non-Vacuity Witness:** Constructively inhabits a full 4-step `SyncTrace`
+(`atomicWriteFilev` → `atomicRename` → `writevAllAndSync` → `walTruncate`) starting
+from `emptyFs`, confirming the multi-step capstone specification is non-vacuous and composable.
 -/
 theorem syncTrace_nonvacuous :
     ∃ (fsFinal : PosixFs) (absFinal : DiskView),
       SyncTrace (fun _ => "/data") 64 1024 emptyFs fsFinal (fun _ => none) absFinal ∧
-      absFinal "/data/wal" = some [1, 2, 3, 4] := by
+      absFinal "/data/wal" = some [1, 2, 3] := by
   let parentOf : Path → Path := fun _ => "/data"
   have hIov : (1 : Nat) ≤ 64 := by omega
   have hMax : (1 : Nat) ≤ 1024 := by omega
@@ -278,25 +306,23 @@ theorem syncTrace_nonvacuous :
   let abs1 := diskSet (fun _ => none) "/data/stage" [1, 2]
   have t1 : SyncTrace parentOf 64 1024 emptyFs fs1 (fun _ => none) abs1 :=
     SyncTrace.stepAtomicWritev t0 rfl rfl (by decide) rfl hVec1
-  let fs2 := syncDirFs parentOf "/data" (renamePath fs1 "/data/stage" "/data/wal")
+  let fs2 := syncDirFs parentOf "/data" (syncDirFs parentOf "/data" (renamePath fs1 "/data/stage" "/data/wal"))
   let abs2 := diskRename abs1 "/data/stage" "/data/wal"
   have hSNeW : "/data/stage" ≠ "/data/wal" := by decide
-  have hTNeS : "/data/.tmp" ≠ "/data/stage" := by decide
-  have hTNeW : "/data/.tmp" ≠ "/data/wal" := by decide
   have hFs1Stage : fs1.durDir "/data/stage" = some 0 := by
     simp only [fs1, atomicWriteState, createFile, writeInode, syncInode, renamePath, syncDirFs,
                parentOf, ↓reduceIte]
-  have hFs1Ino : fs1.inodes 0 = some ⟨[1, 2], [1, 2], false⟩ := by
+  have hFs1Ino : fs1.inodes 0 = some ⟨[1, 2], [1, 2], .clean⟩ := by
     simp only [fs1, atomicWriteState, createFile, writeInode, syncInode, renamePath, syncDirFs,
                ↓reduceIte, Option.map_some]
   have t2 : SyncTrace parentOf 64 1024 emptyFs fs2 (fun _ => none) abs2 :=
-    SyncTrace.stepAtomicRename t1 hFs1Stage hFs1Ino hSNeW rfl
+    SyncTrace.stepAtomicRename t1 hFs1Stage hFs1Ino hSNeW
   let fs3 := syncInode (appendInode fs2 0 [3, 4]) 0
   let abs3 := diskAppend abs2 "/data/wal" [3, 4]
   have hFs2Wal : fs2.durDir "/data/wal" = some 0 := by
     simp only [fs2, fs1, atomicWriteState, createFile, writeInode, syncInode, renamePath, syncDirFs,
                parentOf, ↓reduceIte]
-  have hFs2Ino : fs2.inodes 0 = some ⟨[1, 2], [1, 2], false⟩ := hFs1Ino
+  have hFs2Ino : fs2.inodes 0 = some ⟨[1, 2], [1, 2], .clean⟩ := hFs1Ino
   have hFs2NoAlias : ∀ q, q ≠ "/data/wal" → fs2.durDir q ≠ some 0 := by
     intro q hqNe
     by_cases hqS : q = "/data/stage"
@@ -312,8 +338,18 @@ theorem syncTrace_nonvacuous :
                    not_false_eq_true]
   have t3 : SyncTrace parentOf 64 1024 emptyFs fs3 (fun _ => none) abs3 :=
     SyncTrace.stepWalAppendv t2 hFs2Wal hFs2Ino hFs2NoAlias hVec2
-  refine ⟨fs3, abs3, t3, ?_⟩
-  simp only [abs3, abs2, abs1, diskAppend, diskRename, diskSet, ↓reduceIte, Option.map_some,
-             List.cons_append, List.nil_append]
+  let fs4 := syncInode (truncateInode fs3 0 3) 0
+  let abs4 := diskTruncate abs3 "/data/wal" 3
+  have hFs3Wal : fs3.durDir "/data/wal" = some 0 := hFs2Wal
+  have hFs3Ino : fs3.inodes 0 = some ⟨[1, 2, 3, 4], [1, 2, 3, 4], .clean⟩ := by
+    simp only [fs3, syncInode, appendInode, hFs2Ino, ↓reduceIte, Option.map_some,
+               List.cons_append, List.nil_append]
+  have hFs3NoAlias : ∀ q, q ≠ "/data/wal" → fs3.durDir q ≠ some 0 := hFs2NoAlias
+  have t4 : SyncTrace parentOf 64 1024 emptyFs fs4 (fun _ => none) abs4 :=
+    SyncTrace.stepWalTruncate t3 hFs3Wal hFs3Ino hFs3NoAlias
+  refine ⟨fs4, abs4, t4, ?_⟩
+  simp only [abs4, abs3, abs2, abs1, diskTruncate, diskAppend, diskRename, diskSet,
+             ↓reduceIte, Option.map_some, List.cons_append, List.nil_append, List.take_succ_cons,
+             List.take_zero]
 
 end SyncFs.Spec

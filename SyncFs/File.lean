@@ -14,9 +14,24 @@ Open (creating if absent) in `O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC` mode.
 The `mode` permission bits default to `0o644` (subject to the process `umask`).
 If the file is newly created and the directory entry itself must survive a crash,
 call `SyncFs.syncDir` on its parent directory once after creation.
+Note: `pread` fails with `EBADF` on write-only handles (use `openReadWriteAppend` if you
+need to replay with `pread` and then append), and `pwriteAll` fails with `EINVAL` on
+`O_APPEND` handles to prevent Linux/macOS divergence.
 -/
 @[extern "syncfs_open_append"]
 opaque openAppend (path : @& System.FilePath) (mode : UInt32 := 0o644) : IO SyncFile
+
+/--
+Open (creating if absent) in `O_RDWR | O_APPEND | O_CREAT | O_CLOEXEC` mode.
+
+Ideal for WAL recovery-then-append workflows: supports `pread`, `size`, and `truncate`
+for replay/recovery while guaranteeing `writeAll` / `writevAll` / `writeAllAndSync` /
+`writevAllAndSync` always append to EOF (never overwriting offset 0).
+`pwriteAll` is rejected with `EINVAL` on `O_APPEND` handles to prevent Linux/macOS
+divergence. If newly created, call `SyncFs.syncDir` once on the parent directory.
+-/
+@[extern "syncfs_open_read_write_append"]
+opaque openReadWriteAppend (path : @& System.FilePath) (mode : UInt32 := 0o644) : IO SyncFile
 
 /--
 Open (creating or truncating) in `O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC` mode.
@@ -27,12 +42,23 @@ The `mode` permission bits default to `0o644` (subject to the process `umask`).
 opaque openCreateTrunc (path : @& System.FilePath) (mode : UInt32 := 0o644) : IO SyncFile
 
 /--
-Open (creating if absent, without truncating) in `O_RDWR | O_CREAT | O_CLOEXEC` mode.
+Open (creating if absent, without truncating) in `O_RDWR | O_CREAT | O_CLOEXEC` mode,
+with the initial file cursor at offset `0`.
 
 The `mode` permission bits default to `0o644` (subject to the process `umask`).
+Use `pread`/`pwriteAll` for positioned I/O, or `openReadWriteAppend` if you intend to
+append to an existing file with `writeAll`/`writevAll` without overwriting offset `0`.
 -/
 @[extern "syncfs_open_read_write"]
 opaque openReadWrite (path : @& System.FilePath) (mode : UInt32 := 0o644) : IO SyncFile
+
+/--
+Open an existing file in `O_RDONLY | O_CLOEXEC` mode (does **not** create the file if absent).
+
+Supports `pread`, `size`, `syncData`, `syncAll`, and `close`. Write operations fail with `EBADF`.
+-/
+@[extern "syncfs_open_read_only"]
+opaque openReadOnly (path : @& System.FilePath) : IO SyncFile
 
 /--
 Write all bytes from `data` to `f`, retrying `EINTR` and partial `write(2)` calls
@@ -93,6 +119,10 @@ opaque pread (f : @& SyncFile) (offset : UInt64) (len : USize) : IO ByteArray
 /--
 Write all bytes from `data` starting at `offset` via `pwrite(2)` without modifying
 the file offset, retrying `EINTR` and partial writes. `data` is borrowed (`@&`).
+
+Fails with `EINVAL` on handles opened with `O_APPEND` (`openAppend` / `openReadWriteAppend`)
+to prevent silent divergence between Linux (where `pwrite(2)` ignores `offset` on `O_APPEND`)
+and macOS (where `pwrite(2)` honors `offset`).
 -/
 @[extern "syncfs_pwrite_all"]
 opaque pwriteAll (f : @& SyncFile) (offset : UInt64) (data : @& ByteArray) : IO Unit
@@ -119,15 +149,8 @@ closed `SyncFile` returns a clean `IO.Error` (`EBADF`). Does not retry `close(2)
 @[extern "syncfs_close"]
 opaque close (f : @& SyncFile) : IO Unit
 
-/--
-Scoped helper that opens `path` with `openAppend` and ensures `close` runs even if `k`
-throws an exception.
-
-If `k` succeeds, any error returned by `close(2)` is surfaced. If `k` throws an error,
-`close` is attempted on a best-effort basis and the original error from `k` is preserved.
--/
-def withAppend (path : System.FilePath) (k : SyncFile → IO α) : IO α := do
-  let f ← openAppend path
+private def withHandle (openAct : IO SyncFile) (k : SyncFile → IO α) : IO α := do
+  let f ← openAct
   let res : Except IO.Error α ←
     try
       pure (Except.ok (← k f))
@@ -143,6 +166,44 @@ def withAppend (path : System.FilePath) (k : SyncFile → IO α) : IO α := do
     catch _ =>
       pure ()
     throw e
+
+/--
+Scoped helper that opens `path` with `openAppend` and ensures `close` runs even if `k`
+throws an exception.
+
+If `k` succeeds, any error returned by `close(2)` is surfaced. If `k` throws an error,
+`close` is attempted on a best-effort basis and the original error from `k` is preserved.
+-/
+def withAppend (path : System.FilePath) (k : SyncFile → IO α) : IO α :=
+  withHandle (openAppend path) k
+
+/--
+Scoped helper that opens `path` with `openReadWriteAppend` and ensures `close` runs even
+if `k` throws an exception (preserving the primary exception from `k`).
+-/
+def withReadWriteAppend (path : System.FilePath) (k : SyncFile → IO α) : IO α :=
+  withHandle (openReadWriteAppend path) k
+
+/--
+Scoped helper that opens `path` with `openReadWrite` and ensures `close` runs even
+if `k` throws an exception (preserving the primary exception from `k`).
+-/
+def withReadWrite (path : System.FilePath) (k : SyncFile → IO α) : IO α :=
+  withHandle (openReadWrite path) k
+
+/--
+Scoped helper that opens `path` with `openCreateTrunc` and ensures `close` runs even
+if `k` throws an exception (preserving the primary exception from `k`).
+-/
+def withCreateTrunc (path : System.FilePath) (k : SyncFile → IO α) : IO α :=
+  withHandle (openCreateTrunc path) k
+
+/--
+Scoped helper that opens `path` with `openReadOnly` and ensures `close` runs even
+if `k` throws an exception (preserving the primary exception from `k`).
+-/
+def withReadOnly (path : System.FilePath) (k : SyncFile → IO α) : IO α :=
+  withHandle (openReadOnly path) k
 
 end SyncFile
 

@@ -11,10 +11,14 @@ Controls durability strength for flush operations. Default is `.full`.
   - **Linux:** `fdatasync(2)` for `syncData`, `fsync(2)` for `syncAll` / `syncFile` / `syncDir`.
   - **macOS:** `fcntl(fd, F_FULLFSYNC)` (flushes drive write caches), falling back to `fsync(2)`
     only when `F_FULLFSYNC` fails with `ENOTSUP`, `EINVAL`, or `ENOTTY`.
+  - This is the mode corresponding to the crash-durability guarantees in `SyncFs.Spec`.
 - `.barrier`:
   - **Linux:** `fdatasync(2)` for `syncData`, `fsync(2)` for `syncAll` / `syncFile` / `syncDir`.
   - **macOS:** `fcntl(fd, F_BARRIERFSYNC)` (when defined, with the same fallback to `fsync(2)`),
     otherwise `fsync(2)`.
+  - **Warning (macOS):** `F_BARRIERFSYNC` guarantees write *ordering*, **not** immediate
+    power-loss durability (bytes may still reside in the drive's volatile write cache).
+    Always use `.full` before acknowledging durable consensus/WAL commits.
 - `.none`:
   - No-op durability barrier. Intended for benchmarks and ephemeral tests only.
 -/

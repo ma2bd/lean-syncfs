@@ -588,6 +588,52 @@ private def testConcurrentAtomicWriters (dir : System.FilePath) : IO Unit := do
   let names ← listDirNames sub
   assertEq "zero stray temps after concurrent writers" names #["shared.bin"]
 
+private def testReadWriteAppendAndReadOnly (dir : System.FilePath) : IO Unit := do
+  let sub := dir / "rwa_ro"
+  IO.FS.createDirAll sub
+  let walPath := sub / "replay_then_append.wal"
+
+  -- openReadOnly on nonexistent file MUST fail with ENOENT and NOT create the file
+  expectError "openReadOnly ENOENT"
+    (SyncFile.openReadOnly walPath)
+    fun | .noFileOrDirectory .. => true | _ => false
+  assertTrue "openReadOnly did not create missing file" (!(← walPath.pathExists))
+
+  -- Seed initial WAL via withCreateTrunc
+  SyncFile.withCreateTrunc walPath fun f => do
+    f.writeAllAndSync "hdr|rec1|".toUTF8 .full
+
+  -- Replay via pread and then append via writevAllAndSync on the SAME handle (openReadWriteAppend)
+  SyncFile.withReadWriteAppend walPath fun f => do
+    let sz ← f.size
+    let existing ← f.pread 0 sz.toUSize
+    assertByteArrayEq "withReadWriteAppend pread replay" existing "hdr|rec1|".toUTF8
+    -- pwriteAll on O_APPEND handle MUST fail with EINVAL (Linux/macOS consistency)
+    expectError "pwriteAll on openReadWriteAppend EINVAL"
+      (f.pwriteAll 0 "BAD".toUTF8)
+      fun | .invalidArgument .. => true | _ => false
+    -- Appending writes to EOF, never overwriting offset 0
+    f.writevAllAndSync #["rec2|".toUTF8, "rec3|".toUTF8] .full
+
+  -- Verify via withReadOnly (reads succeed, writes fail cleanly)
+  let readOut ← SyncFile.withReadOnly walPath fun f => do
+    let sz ← f.size
+    expectError "writeAll on openReadOnly fails" (f.writeAll "x".toUTF8) (fun _ => true)
+    f.pread 0 sz.toUSize
+  assertByteArrayEq "openReadWriteAppend preserved header and appended" readOut "hdr|rec1|rec2|rec3|".toUTF8
+
+  -- pwriteAll on openAppend also fails with EINVAL
+  SyncFile.withAppend walPath fun f => do
+    expectError "pwriteAll on openAppend EINVAL"
+      (f.pwriteAll 0 "BAD".toUTF8)
+      fun | .invalidArgument .. => true | _ => false
+
+  -- withReadWrite allows positioned pwriteAll without O_APPEND
+  SyncFile.withReadWrite walPath fun f => do
+    f.pwriteAll 0 "HDR".toUTF8
+    f.syncData .full
+  assertByteArrayEq "withReadWrite pwriteAll" (← IO.FS.readBinFile walPath) "HDR|rec1|rec2|rec3|".toUTF8
+
 private def testCFaultInjection (_dir : System.FilePath) : IO Unit :=
   runCFaultTests
 
@@ -615,6 +661,7 @@ def main : IO UInt32 := do
       ("off_t overflow rejection + empty pwriteAll", testOffTOverflowAndEmptyPwrite),
       ("bare relative paths ('.' parent dir)", testBareRelativePaths),
       ("concurrent atomicWriteFile/atomicWriteFilev contention", testConcurrentAtomicWriters),
+      ("openReadWriteAppend / openReadOnly / pwrite O_APPEND guard / with* helpers", testReadWriteAppendAndReadOnly),
       ("C syscall fault-injection (EINTR, partial write/writev, close, fallbacks, cleanup)", testCFaultInjection)
     ]
 

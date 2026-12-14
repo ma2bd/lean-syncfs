@@ -31,8 +31,10 @@ private def allowedSpecAxioms : NameSet :=
 private def expectedExterns : NameSet :=
   NameSet.empty
     |>.insert `SyncFs.SyncFile.openAppend
+    |>.insert `SyncFs.SyncFile.openReadWriteAppend
     |>.insert `SyncFs.SyncFile.openCreateTrunc
     |>.insert `SyncFs.SyncFile.openReadWrite
+    |>.insert `SyncFs.SyncFile.openReadOnly
     |>.insert `SyncFs.SyncFile.writeAll
     |>.insert `SyncFs.SyncFile.writevAll
     |>.insert `SyncFs.SyncFile.syncData

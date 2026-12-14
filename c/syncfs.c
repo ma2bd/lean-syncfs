@@ -70,6 +70,7 @@ enum {
 
 typedef struct {
     int fd;
+    bool is_append;
 } syncfs_file_t;
 
 static _Atomic(lean_external_class *) g_syncfs_file_class = NULL;
@@ -114,7 +115,7 @@ static lean_obj_res syncfs_mk_errno(int errnum, b_lean_obj_arg fname) {
     return lean_io_result_mk_error(lean_decode_io_error(errnum, fname));
 }
 
-static lean_obj_res syncfs_wrap_fd(int fd) {
+static lean_obj_res syncfs_wrap_fd(int fd, bool is_append) {
     syncfs_file_t * f = (syncfs_file_t *)malloc(sizeof(syncfs_file_t));
     if (f == NULL) {
         int saved = errno ? errno : ENOMEM;
@@ -122,13 +123,23 @@ static lean_obj_res syncfs_wrap_fd(int fd) {
         return syncfs_mk_errno(saved, NULL);
     }
     f->fd = fd;
+    f->is_append = is_append;
     lean_object * obj = lean_alloc_external(syncfs_get_file_class(), f);
     return lean_io_result_mk_ok(obj);
 }
 
-static bool syncfs_extract_fd(b_lean_obj_arg file_obj, int * out_fd) {
+static bool syncfs_extract_file(b_lean_obj_arg file_obj, syncfs_file_t ** out_file) {
     syncfs_file_t * f = (syncfs_file_t *)lean_get_external_data(file_obj);
     if (f == NULL || f->fd < 0) {
+        return false;
+    }
+    *out_file = f;
+    return true;
+}
+
+static bool syncfs_extract_fd(b_lean_obj_arg file_obj, int * out_fd) {
+    syncfs_file_t * f = NULL;
+    if (!syncfs_extract_file(file_obj, &f)) {
         return false;
     }
     *out_fd = f->fd;
@@ -416,11 +427,15 @@ static lean_obj_res syncfs_open_with_flags(b_lean_obj_arg path_obj, int flags, u
     if (fd < 0) {
         return syncfs_mk_errno(errno, path_obj);
     }
-    return syncfs_wrap_fd(fd);
+    return syncfs_wrap_fd(fd, (flags & O_APPEND) != 0);
 }
 
 LEAN_EXPORT lean_obj_res syncfs_open_append(b_lean_obj_arg path_obj, uint32_t mode) {
     return syncfs_open_with_flags(path_obj, O_WRONLY | O_APPEND | O_CREAT, mode);
+}
+
+LEAN_EXPORT lean_obj_res syncfs_open_read_write_append(b_lean_obj_arg path_obj, uint32_t mode) {
+    return syncfs_open_with_flags(path_obj, O_RDWR | O_APPEND | O_CREAT, mode);
 }
 
 LEAN_EXPORT lean_obj_res syncfs_open_create_trunc(b_lean_obj_arg path_obj, uint32_t mode) {
@@ -429,6 +444,10 @@ LEAN_EXPORT lean_obj_res syncfs_open_create_trunc(b_lean_obj_arg path_obj, uint3
 
 LEAN_EXPORT lean_obj_res syncfs_open_read_write(b_lean_obj_arg path_obj, uint32_t mode) {
     return syncfs_open_with_flags(path_obj, O_RDWR | O_CREAT, mode);
+}
+
+LEAN_EXPORT lean_obj_res syncfs_open_read_only(b_lean_obj_arg path_obj) {
+    return syncfs_open_with_flags(path_obj, O_RDONLY, 0);
 }
 
 LEAN_EXPORT lean_obj_res syncfs_write_all(b_lean_obj_arg file_obj, b_lean_obj_arg data) {
@@ -563,10 +582,16 @@ LEAN_EXPORT lean_obj_res syncfs_pread(b_lean_obj_arg file_obj, uint64_t offset, 
 LEAN_EXPORT lean_obj_res syncfs_pwrite_all(
     b_lean_obj_arg file_obj, uint64_t offset, b_lean_obj_arg data
 ) {
-    int fd;
-    if (!syncfs_extract_fd(file_obj, &fd)) {
+    syncfs_file_t * f = NULL;
+    if (!syncfs_extract_file(file_obj, &f)) {
         return syncfs_mk_errno(EBADF, NULL);
     }
+    if (f->is_append) {
+        /* Reject pwrite on O_APPEND handles to prevent Linux/macOS divergence
+           (Linux pwrite(2) ignores offset on O_APPEND, while macOS honors it). */
+        return syncfs_mk_errno(EINVAL, NULL);
+    }
+    int fd = f->fd;
     size_t len = lean_sarray_size(data);
     if (len > 0) {
         const uint8_t * ptr = lean_sarray_cptr(data);

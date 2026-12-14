@@ -6,16 +6,20 @@ public section
 # `SyncFs.Spec.Contract` — Abstract Crash-Durability Contract for Downstream Proofs
 
 This module defines the abstract crash-recovery contracts satisfied by `lean-syncfs`
-operations. Downstream verified storage engines (WALs, Raft/BFT consensus logs,
-key-value stores, metadata managers) can import `SyncFs.Spec` and place these
-predicates directly in the premises of their own crash-recovery theorems without
-modeling POSIX page-cache internals.
+operations under **`SyncMode.full`** (the default mode; note that `SyncMode.barrier`
+on macOS guarantees write ordering rather than immediate power-loss durability, and
+`SyncMode.none` disables durability barriers). Downstream verified storage engines
+(WALs, Raft/BFT consensus logs, key-value stores, metadata managers) can import
+`SyncFs.Spec` and place these predicates directly in the premises of their own
+crash-recovery theorems without modeling POSIX page-cache internals.
 
 - `AtomicWriteCrashSafe` / `AtomicWriteDurable`: crash-atomic all-or-nothing replacement
   for `SyncFs.atomicWriteFile` and `SyncFs.atomicWriteFilev`.
-- `WalAppendCrashSafe` / `WalAppendDurable`: prefix-durable append semantics for
+- `WalAppendCrashSafe` / `WalAppendDurable`: prefix-preserving append semantics for
   `SyncFs.SyncFile.writeAllAndSync` and `SyncFs.SyncFile.writevAllAndSync`
   (assuming the WAL file's directory entry was persisted with `SyncFs.syncDir`).
+- `WalTruncateCrashSafe` / `WalTruncateDurable`: recovery truncation semantics for
+  `SyncFs.SyncFile.truncate` followed by `SyncFs.SyncFile.syncAll`.
 - `AtomicRenameCrashSafe` / `AtomicRenameDurable`: crash-atomic rename semantics for
   `SyncFs.atomicRename` (assuming the source inode's data is already durable).
 -/
@@ -78,14 +82,17 @@ If an error occurs before `rename(2)` succeeds and cleanup unlinks `tmp`:
 **Mid-operation crash safety contract for `writeAllAndSync` / `writevAllAndSync`.**
 
 Given a durably linked WAL file at `wal` with previously durable contents `oldBytes`,
-if power fails at any point while appending `appended`:
-1. `wal` recovers to `some (oldBytes ++ p)` for some prefix `p <+: appended`
-   (so framed records with length + checksum can safely truncate any torn tail on replay).
-2. Every other path `p ≠ wal` is untouched.
+if power fails at any point while appending new bytes:
+1. Every previously synced byte in `oldBytes` remains strictly intact
+   (`∃ tail, recovered wal = some (oldBytes ++ tail)`). The unsynced `tail` may be empty,
+   partial, zero-filled, or out-of-order (matching real ext4/XFS/APFS behavior where `i_size`
+   can persist ahead of data blocks), which is why WAL callers must validate appended records
+   with per-record checksums and truncate torn tails on recovery.
+2. Every other path `q ≠ wal` is untouched.
 -/
 @[expose] def WalAppendCrashSafe
-    (oldDisk : DiskView) (wal : Path) (oldBytes appended : Bytes) (recovered : DiskView) : Prop :=
-  (∃ p, p <+: appended ∧ recovered wal = some (oldBytes ++ p)) ∧
+    (oldDisk : DiskView) (wal : Path) (oldBytes : Bytes) (recovered : DiskView) : Prop :=
+  (∃ tail, recovered wal = some (oldBytes ++ tail)) ∧
   (∀ q, q ≠ wal → recovered q = oldDisk q)
 
 /--
@@ -98,6 +105,30 @@ Once `writeAllAndSync` / `writevAllAndSync` returns `ok ()` on a durably linked 
 @[expose] def WalAppendDurable
     (oldDisk : DiskView) (wal : Path) (oldBytes appended : Bytes) (recovered : DiskView) : Prop :=
   recovered wal = some (oldBytes ++ appended) ∧
+  (∀ q, q ≠ wal → recovered q = oldDisk q)
+
+/--
+**Mid-operation crash safety contract for WAL recovery `truncate` + `syncAll`.**
+
+When shrinking a durably linked WAL file at `wal` from `oldBytes` to `newLen` bytes
+(e.g., removing a torn tail on replay), crashing before `syncAll` completes recovers `wal`
+to either its pre-truncate contents `oldBytes` or the truncated prefix `oldBytes.take newLen`,
+leaving all other paths untouched.
+-/
+@[expose] def WalTruncateCrashSafe
+    (oldDisk : DiskView) (wal : Path) (oldBytes : Bytes) (newLen : Nat) (recovered : DiskView) : Prop :=
+  (recovered wal = some oldBytes ∨ recovered wal = some (oldBytes.take newLen)) ∧
+  (∀ q, q ≠ wal → recovered q = oldDisk q)
+
+/--
+**Post-return durability contract for WAL recovery `truncate` + `syncAll`.**
+
+Once `syncAll` completes after `truncate wal newLen`, every subsequent crash recovers `wal`
+to `some (oldBytes.take newLen)`, leaving all other paths untouched.
+-/
+@[expose] def WalTruncateDurable
+    (oldDisk : DiskView) (wal : Path) (oldBytes : Bytes) (newLen : Nat) (recovered : DiskView) : Prop :=
+  recovered wal = some (oldBytes.take newLen) ∧
   (∀ q, q ≠ wal → recovered q = oldDisk q)
 
 /--

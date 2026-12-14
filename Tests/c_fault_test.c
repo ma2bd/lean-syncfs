@@ -614,6 +614,33 @@ static bool test_eintr_and_partial_write(void) {
     g_mock.write_return_zero = true;
     CHECK(expect_io_errno_tag(syncfs_write_all(fh, ba), EIO, NULL), "write returning 0 must yield EIO");
 
+    /* pwriteAll on O_APPEND handle MUST fail with EINVAL (prevents Linux/macOS divergence) */
+    g_mock.write_return_zero = false;
+    CHECK(expect_io_errno_tag(syncfs_pwrite_all(fh, 0, ba), EINVAL, NULL),
+          "pwriteAll on openAppend must fail with EINVAL");
+    CHECK(g_mock.pwrite_calls == 0, "rejected pwriteAll on O_APPEND must not invoke pwrite(2)");
+
+    /* openReadWriteAppend: sets O_RDWR|O_APPEND|O_CREAT|O_CLOEXEC and rejects pwriteAll */
+    lean_obj_res r_rwa = syncfs_open_read_write_append(path, 0600);
+    CHECK(lean_io_result_is_ok(r_rwa), "openReadWriteAppend failed");
+    CHECK((g_mock.last_open_flags & (O_RDWR | O_APPEND | O_CREAT | O_CLOEXEC)) ==
+          (O_RDWR | O_APPEND | O_CREAT | O_CLOEXEC), "openReadWriteAppend flags mismatch");
+    lean_obj_res fh_rwa = lean_io_result_take_value(r_rwa);
+    CHECK(expect_io_errno_tag(syncfs_pwrite_all(fh_rwa, 0, ba), EINVAL, NULL),
+          "pwriteAll on openReadWriteAppend must fail with EINVAL");
+    CHECK(expect_io_ok(syncfs_close(fh_rwa)), "close rwa failed");
+    lean_dec(fh_rwa);
+
+    /* openReadOnly: sets O_RDONLY|O_CLOEXEC without O_CREAT */
+    lean_obj_res r_ro = syncfs_open_read_only(path);
+    CHECK(lean_io_result_is_ok(r_ro), "openReadOnly failed");
+    CHECK((g_mock.last_open_flags & O_ACCMODE) == O_RDONLY &&
+          (g_mock.last_open_flags & O_CREAT) == 0 &&
+          (g_mock.last_open_flags & O_CLOEXEC) != 0, "openReadOnly flags mismatch");
+    lean_obj_res fh_ro = lean_io_result_take_value(r_ro);
+    CHECK(expect_io_ok(syncfs_close(fh_ro)), "close ro failed");
+    lean_dec(fh_ro);
+
     lean_dec(ba);
     CHECK(expect_io_ok(syncfs_close(fh)), "close should succeed");
     lean_dec(fh);
