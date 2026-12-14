@@ -98,6 +98,9 @@ typedef struct {
     /* Recorded paths */
     char last_open_path[512];
     int last_open_flags;
+    mode_t last_open_mode;
+    int dir_open_calls;
+    char dir_open_paths[4][512];
     char last_rename_src[512];
     char last_rename_dst[512];
     char last_unlink_path[512];
@@ -167,10 +170,16 @@ static int mock_open(const char * path, int flags, ...) {
         mode = (mode_t)va_arg(ap, int);
         va_end(ap);
     }
-    (void)mode;
     g_mock.open_calls++;
     snprintf(g_mock.last_open_path, sizeof(g_mock.last_open_path), "%s", path);
     g_mock.last_open_flags = flags;
+    g_mock.last_open_mode = mode;
+    if (flags & O_DIRECTORY) {
+        if (g_mock.dir_open_calls < 4) {
+            snprintf(g_mock.dir_open_paths[g_mock.dir_open_calls], 512, "%s", path);
+        }
+        g_mock.dir_open_calls++;
+    }
 
     if (g_mock.open_eintr_rem > 0) {
         g_mock.open_eintr_rem--;
@@ -851,10 +860,10 @@ static bool test_atomic_write_faults_and_cleanup(void) {
     lean_obj_res path = lean_mk_string("/mock/dir/target.bin");
     lean_obj_res ba = mk_ba((const uint8_t *)"atomic-data", 11);
 
-    /* Case A: 5 EEXIST collisions on temp creation -> retries and succeeds */
+    /* Case A: 5 EEXIST collisions on temp creation -> retries and succeeds with explicit file_mode */
     mock_reset();
     g_mock.open_eexist_rem = 5;
-    CHECK(expect_io_ok(syncfs_atomic_write_file(path, ba, SYNCFS_MODE_FULL)),
+    CHECK(expect_io_ok(syncfs_atomic_write_file(path, ba, SYNCFS_MODE_FULL, 0600)),
           "atomicWriteFile should retry EEXIST");
     /* 5 EEXIST + 1 temp open + 1 syncDir open = 7 */
     CHECK(g_mock.open_calls == 7 && g_mock.rename_calls == 1 && g_mock.unlink_calls == 0,
@@ -865,10 +874,27 @@ static bool test_atomic_write_faults_and_cleanup(void) {
     g_mock.write_fail_errno = ENOSPC;
     g_mock.close_clobber_errno = EPERM;
     g_mock.unlink_clobber_errno = EACCES;
-    CHECK(expect_io_errno_tag(syncfs_atomic_write_file(path, ba, SYNCFS_MODE_FULL), ENOSPC, path),
+    CHECK(expect_io_errno_tag(syncfs_atomic_write_file(path, ba, SYNCFS_MODE_FULL, 0644), ENOSPC, path),
           "write ENOSPC must be preserved across cleanup");
     CHECK(g_mock.close_calls == 1 && g_mock.unlink_calls == 1 && g_mock.rename_calls == 0,
           "write failure must close and unlink temp without renaming");
+    CHECK(g_mock.last_open_mode == 0644, "temp file mode 0644 mismatch");
+
+    /* Case B2: explicit 0600 mode reaches open(2) */
+    mock_reset();
+    g_mock.write_fail_errno = ENOSPC;
+    CHECK(expect_io_errno_tag(syncfs_atomic_write_file(path, ba, SYNCFS_MODE_FULL, 0600), ENOSPC, path),
+          "write ENOSPC with 0600 failed");
+    CHECK(g_mock.last_open_mode == 0600, "temp file mode 0600 must be passed to open(2)");
+
+    /* Case B3: trailing slash target rejected immediately with EISDIR (0 opens, 0 writes) */
+    mock_reset();
+    lean_obj_res slash_path = lean_mk_string("/mock/dir/");
+    CHECK(expect_io_errno_tag(syncfs_atomic_write_file(slash_path, ba, SYNCFS_MODE_FULL, 0644), EISDIR, slash_path),
+          "trailing slash target must fail immediately with EISDIR");
+    CHECK(g_mock.open_calls == 0 && g_mock.write_calls == 0 && g_mock.unlink_calls == 0,
+          "trailing slash rejection must perform zero syscalls");
+    lean_dec(slash_path);
 
     /* Case C: syncAll fails with EIO -> close + unlink + EIO preserved */
     mock_reset();
@@ -878,7 +904,7 @@ static bool test_atomic_write_faults_and_cleanup(void) {
     g_mock.fsync_fail_errno = EIO;
 #endif
     g_mock.unlink_clobber_errno = EPERM;
-    CHECK(expect_io_errno_tag(syncfs_atomic_write_file(path, ba, SYNCFS_MODE_FULL), EIO, path),
+    CHECK(expect_io_errno_tag(syncfs_atomic_write_file(path, ba, SYNCFS_MODE_FULL, 0644), EIO, path),
           "syncAll EIO must be preserved");
     CHECK(g_mock.close_calls == 1 && g_mock.unlink_calls == 1 && g_mock.rename_calls == 0,
           "syncAll failure must close and unlink temp");
@@ -887,7 +913,7 @@ static bool test_atomic_write_faults_and_cleanup(void) {
     mock_reset();
     g_mock.close_fail_errno = EIO;
     g_mock.unlink_clobber_errno = EPERM;
-    CHECK(expect_io_errno_tag(syncfs_atomic_write_file(path, ba, SYNCFS_MODE_FULL), EIO, path),
+    CHECK(expect_io_errno_tag(syncfs_atomic_write_file(path, ba, SYNCFS_MODE_FULL, 0644), EIO, path),
           "close EIO must be preserved");
     CHECK(g_mock.close_calls == 1 && g_mock.unlink_calls == 1 && g_mock.rename_calls == 0,
           "close failure must not retry close, must unlink temp");
@@ -896,7 +922,7 @@ static bool test_atomic_write_faults_and_cleanup(void) {
     mock_reset();
     g_mock.rename_fail_errno = EXDEV;
     g_mock.unlink_clobber_errno = EPERM;
-    CHECK(expect_io_errno_tag(syncfs_atomic_write_file(path, ba, SYNCFS_MODE_FULL), EXDEV, path),
+    CHECK(expect_io_errno_tag(syncfs_atomic_write_file(path, ba, SYNCFS_MODE_FULL, 0644), EXDEV, path),
           "rename EXDEV must be preserved");
     CHECK(g_mock.close_calls == 1 && g_mock.rename_calls == 1 && g_mock.unlink_calls == 1,
           "rename failure must unlink temp without double-closing fd");
@@ -904,7 +930,7 @@ static bool test_atomic_write_faults_and_cleanup(void) {
     /* Case F: syncDir fails AFTER rename succeeded -> MUST NOT unlink tmp_path! */
     mock_reset();
     g_mock.open_fail_dir_errno = EIO;
-    CHECK(expect_io_errno_tag(syncfs_atomic_write_file(path, ba, SYNCFS_MODE_FULL), EIO, path),
+    CHECK(expect_io_errno_tag(syncfs_atomic_write_file(path, ba, SYNCFS_MODE_FULL, 0644), EIO, path),
           "post-rename syncDir EIO must be returned");
     CHECK(g_mock.rename_calls == 1 && g_mock.unlink_calls == 0,
           "post-rename syncDir failure MUST NOT unlink tmp_path");
@@ -915,18 +941,32 @@ static bool test_atomic_write_faults_and_cleanup(void) {
     lean_obj_res arr = lean_alloc_array(2, 2);
     lean_array_set_core(arr, 0, mk_ba((const uint8_t *)"hello-", 6));
     lean_array_set_core(arr, 1, mk_ba((const uint8_t *)"world", 5));
-    CHECK(expect_io_ok(syncfs_atomic_write_filev(path, arr, SYNCFS_MODE_FULL)),
+    CHECK(expect_io_ok(syncfs_atomic_write_filev(path, arr, SYNCFS_MODE_FULL, 0600)),
           "atomicWriteFilev mock failed");
     CHECK(g_mock.len == 11 && memcmp(g_mock.buf, "hello-world", 11) == 0,
           "atomicWriteFilev byte mismatch");
     lean_dec(arr);
 
-    /* Case H: atomicRename & syncDir empty/bare paths */
+    /* Case H: same-dir vs cross-dir atomicRename & syncDir empty/bare paths */
     mock_reset();
     lean_obj_res src = lean_mk_string("bare_src");
     lean_obj_res dst = lean_mk_string("bare_dst");
     CHECK(expect_io_ok(syncfs_atomic_rename(src, dst, SYNCFS_MODE_FULL)), "atomicRename bare failed");
-    CHECK(strcmp(g_mock.last_open_path, ".") == 0, "bare dst parent dir must sync '.'");
+    CHECK(g_mock.dir_open_calls == 1 && strcmp(g_mock.dir_open_paths[0], ".") == 0,
+          "same-dir bare rename must sync '.' once");
+
+    /* Cross-directory rename MUST sync both parent_dst and parent_src */
+    mock_reset();
+    lean_obj_res csrc = lean_mk_string("/dirA/src.bin");
+    lean_obj_res cdst = lean_mk_string("/dirB/dst.bin");
+    CHECK(expect_io_ok(syncfs_atomic_rename(csrc, cdst, SYNCFS_MODE_FULL)), "cross-dir atomicRename failed");
+    CHECK(g_mock.dir_open_calls == 2 &&
+          strcmp(g_mock.dir_open_paths[0], "/dirB") == 0 &&
+          strcmp(g_mock.dir_open_paths[1], "/dirA") == 0,
+          "cross-dir atomicRename must sync both dst parent and src parent");
+    lean_dec(csrc);
+    lean_dec(cdst);
+
     lean_obj_res empty_dir = lean_mk_string("");
     CHECK(expect_io_ok(syncfs_sync_dir(empty_dir, SYNCFS_MODE_FULL)), "syncDir empty failed");
     CHECK(strcmp(g_mock.last_open_path, ".") == 0, "empty dir must sync '.'");
@@ -943,7 +983,7 @@ static bool test_atomic_write_faults_and_cleanup(void) {
     free(p3);
 
     /* Empty path to atomicWriteFile -> ENOENT */
-    CHECK(expect_io_err(syncfs_atomic_write_file(empty_dir, ba, SYNCFS_MODE_FULL)),
+    CHECK(expect_io_err(syncfs_atomic_write_file(empty_dir, ba, SYNCFS_MODE_FULL, 0644)),
           "empty target path must fail");
 
     lean_dec(empty_dir);

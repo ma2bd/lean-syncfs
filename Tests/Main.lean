@@ -281,6 +281,26 @@ private def testAtomicWriteAndRename (dir : System.FilePath) : IO Unit := do
   atomicRename src2 dst .full
   assertByteArrayEq "atomicRename replace" (← IO.FS.readBinFile dst) stageData2
 
+  -- Cross-directory atomicRename (syncs both dst parent and src parent)
+  let dirA := sub / "dirA"
+  let dirB := sub / "dirB"
+  IO.FS.createDirAll dirA
+  IO.FS.createDirAll dirB
+  let crossSrc := dirA / "moved.bin"
+  let crossDst := dirB / "arrived.bin"
+  atomicWriteFile crossSrc "cross-dir-payload".toUTF8 .full
+  atomicRename crossSrc crossDst .full
+  assertByteArrayEq "cross-dir atomicRename readback" (← IO.FS.readBinFile crossDst) "cross-dir-payload".toUTF8
+  assertTrue "cross-dir atomicRename removes src" (!(← crossSrc.pathExists))
+
+  -- Trailing slash rejected immediately with EISDIR (no stray temp files)
+  let trailingSlash : System.FilePath := s!"{existingSubdir}/"
+  expectError "atomicWriteFile trailing slash EISDIR"
+    (atomicWriteFile trailingSlash v1 .full)
+    fun | .inappropriateType .. => true | _ => false
+  let subNames ← listDirNames existingSubdir
+  assertEq "no temp files created inside trailing-slash dir" subNames #[]
+
 private def testCloseAndUseAfterClose (dir : System.FilePath) : IO Unit := do
   let path := dir / "close_test.dat"
   let f ← SyncFile.openCreateTrunc path
@@ -441,6 +461,14 @@ private def testPermissionsAndSyncFileFallbacks (dir : System.FilePath) : IO Uni
   let f3 ← SyncFile.openReadWrite pRw 0o600
   f3.close
   assertEq "openReadWrite mode 0o600" (← testFileMode pRw) expected600
+
+  -- atomicWriteFile & atomicWriteFilev with explicit 0o600 (secret key / salt preservation)
+  let pSecret := sub / "secret.key"
+  atomicWriteFile pSecret "secret-v1".toUTF8 .full 0o600
+  assertEq "atomicWriteFile mode 0o600" (← testFileMode pSecret) expected600
+  atomicWriteFilev pSecret #["secret-".toUTF8, "v2".toUTF8] .full 0o600
+  assertEq "atomicWriteFilev mode 0o600" (← testFileMode pSecret) expected600
+  assertByteArrayEq "atomicWriteFilev 0o600 bytes" (← IO.FS.readBinFile pSecret) "secret-v2".toUTF8
 
   -- syncFile on read-only (0o400) file
   let pRo := sub / "readonly.bin"

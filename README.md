@@ -54,7 +54,13 @@ On macOS (APFS / NVMe), `fsync(2)` only flushes data to the drive's volatile wri
    Although `SyncFile` closes its descriptor automatically in its GC finalizer if forgotten, finalizers cannot surface delayed writeback errors from `close(2)`. Prefer `SyncFile.close` or `SyncFile.withAppend` on durable write paths.
 4. **No `EINTR` retry on `close(2)`:**
    Following POSIX/Linux semantics, `close(2)` is never retried on `EINTR` (retrying can close an unrelated descriptor reused by another thread). Explicit `SyncFile.close` marks the handle closed before calling `close(2)` and reports any `close(2)` error cleanly; subsequent `close` calls are idempotent no-ops and any other use-after-close returns `EBADF`.
-5. **POSIX-only (Linux and macOS):**
+5. **Treat `syncData`/`syncAll` `EIO` as fatal (Linux `errseq_t`):**
+   On Linux (≥ 4.13), writeback errors are reported once per descriptor and cleared from the page cache—retrying `fsync`/`fdatasync` after an `EIO` can falsely return `0`. `lean-syncfs` never retries sync on `EIO`; callers should treat a failed durability barrier as fatal/unrecoverable.
+6. **File permissions & symlinks on `atomicWriteFile`:**
+   `atomicWriteFile` / `atomicWriteFilev` accept an optional `(fileMode : UInt32 := 0o644)` parameter—pass `fileMode := 0o600` when replacing secret files (keys, salts) so permissions are not widened. Per POSIX `rename(2)`, replacing a symlink replaces the symlink itself rather than writing through it.
+7. **`pread` pre-allocation:**
+   `SyncFile.pread f offset len` pre-allocates a `ByteArray` of capacity `len` (matching `IO.FS.Handle.read`), so avoid passing arbitrarily huge `len` values when reading small files.
+8. **POSIX-only (Linux and macOS):**
    Windows is not targeted.
 
 ---

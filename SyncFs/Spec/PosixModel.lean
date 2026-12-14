@@ -853,6 +853,82 @@ theorem atomicRename_preserves_clean
       · simp [syncDirFs, renamePath, hpD, hpS, hClean.1 p] at hDir
         exact hClean.2.2 p i hDir
 
+/--
+**Theorem (Post-Return Durability of General / Cross-Directory `atomicRename`).**
+
+For *any* `src ≠ dst` (even across different parent directories), syncing `parentOf dst`
+followed by `parentOf src` after `rename(src, dst)` guarantees `AtomicRenameDurable`:
+`dst` durably resolves to `some srcBytes`, `src` is durably removed (`none`), and all
+other paths are untouched.
+-/
+theorem atomicRenameCrossDir_durable
+    {parentOf : Path → Path} {fs0 : PosixFs} {src dst : Path}
+    {ino : InodeId} {st0 : InodeState} {rec : DiskView}
+    (hClean : CleanFs fs0)
+    (hSrcDir : fs0.durDir src = some ino)
+    (hSrcIno : fs0.inodes ino = some st0)
+    (hNe : src ≠ dst)
+    (hCrash : PosixCrash
+      (syncDirFs parentOf (parentOf src)
+        (syncDirFs parentOf (parentOf dst) (renamePath fs0 src dst))) rec) :
+    AtomicRenameDurable (durableDisk fs0) src dst st0.durable rec := by
+  obtain ⟨recDir, recInodes, hRecDir, hRecIno, hRecView⟩ := hCrash
+  have hRecSrcIno : recInodes ino = some st0.durable :=
+    recInode_synced hRecIno hSrcIno (hClean.2.1 ino st0 hSrcIno)
+  refine ⟨?_, ?_, ?_⟩
+  · rw [hRecView dst]
+    have hDirD : recDir dst = some ino := by
+      cases hRecDir dst with
+      | inl h => simpa [syncDirFs, renamePath, hClean.1 src, hSrcDir] using h
+      | inr h => simpa [syncDirFs, renamePath, hClean.1 src, hSrcDir] using h
+    rw [hDirD]
+    simp [hRecSrcIno]
+  · rw [hRecView src]
+    have hDirS : recDir src = none := by
+      cases hRecDir src with
+      | inl h => simpa [syncDirFs, renamePath, hNe] using h
+      | inr h => simpa [syncDirFs, renamePath, hNe] using h
+    simp [hDirS]
+  · intro q hqSrc hqDst
+    rw [hRecView q]
+    have hDirQ : recDir q = fs0.durDir q := by
+      cases hRecDir q with
+      | inl h => simpa [syncDirFs, renamePath, hqDst, hqSrc, hClean.1 q] using h
+      | inr h => simpa [syncDirFs, renamePath, hqDst, hqSrc, hClean.1 q] using h
+    rw [hDirQ]
+    unfold durableDisk
+    cases hCur : fs0.durDir q with
+    | none => rfl
+    | some other =>
+      obtain ⟨st, hSt⟩ := hClean.2.2 q other hCur
+      have hRec := recInode_synced hRecIno hSt (hClean.2.1 other st hSt)
+      simp [hSt, hRec]
+
+/-- Syncing both `parentOf dst` and `parentOf src` after `rename(src, dst)` preserves `CleanFs`. -/
+theorem atomicRenameCrossDir_preserves_clean
+    {parentOf : Path → Path} {fs0 : PosixFs} {src dst : Path}
+    (hClean : CleanFs fs0) :
+    CleanFs
+      (syncDirFs parentOf (parentOf src)
+        (syncDirFs parentOf (parentOf dst) (renamePath fs0 src dst))) := by
+  refine ⟨?_, hClean.2.1, ?_⟩
+  · intro p
+    by_cases hpD : p = dst
+    · subst hpD; simp [syncDirFs, renamePath]
+    · by_cases hpS : p = src
+      · subst hpS; simp [syncDirFs, renamePath, hpD]
+      · simp [syncDirFs, renamePath, hpD, hpS, hClean.1 p]
+  · intro p i hDir
+    by_cases hpD : p = dst
+    · subst hpD
+      simp [syncDirFs, renamePath, hClean.1 src] at hDir
+      exact hClean.2.2 src i hDir
+    · by_cases hpS : p = src
+      · subst hpS
+        simp [syncDirFs, renamePath, hpD] at hDir
+      · simp [syncDirFs, renamePath, hpD, hpS, hClean.1 p] at hDir
+        exact hClean.2.2 p i hDir
+
 /-! ### 4. Mechanized Negative Counterexamples (Why Every Barrier Is Necessary) -/
 
 /--

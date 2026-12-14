@@ -122,13 +122,27 @@ opaque close (f : @& SyncFile) : IO Unit
 /--
 Scoped helper that opens `path` with `openAppend` and ensures `close` runs even if `k`
 throws an exception.
+
+If `k` succeeds, any error returned by `close(2)` is surfaced. If `k` throws an error,
+`close` is attempted on a best-effort basis and the original error from `k` is preserved.
 -/
 def withAppend (path : System.FilePath) (k : SyncFile → IO α) : IO α := do
   let f ← openAppend path
-  try
-    k f
-  finally
+  let res : Except IO.Error α ←
+    try
+      pure (Except.ok (← k f))
+    catch e =>
+      pure (Except.error e)
+  match res with
+  | .ok val =>
     f.close
+    return val
+  | .error e =>
+    try
+      f.close
+    catch _ =>
+      pure ()
+    throw e
 
 end SyncFile
 

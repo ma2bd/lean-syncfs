@@ -738,17 +738,39 @@ LEAN_EXPORT lean_obj_res syncfs_atomic_rename(
     if (!syncfs_validate_path(dst_obj, &dst)) {
         return syncfs_mk_errno(EINVAL, dst_obj);
     }
-    if (rename(src, dst) != 0) {
-        return syncfs_mk_errno(errno, dst_obj);
+    if (mode != SYNCFS_MODE_FULL && mode != SYNCFS_MODE_BARRIER && mode != SYNCFS_MODE_NONE) {
+        return syncfs_mk_errno(EINVAL, dst_obj);
     }
+
+    char * parent_dst = NULL;
+    char * parent_src = NULL;
     if (mode != SYNCFS_MODE_NONE) {
-        char * parent = syncfs_parent_dir_dup(dst);
-        if (parent == NULL) {
+        parent_dst = syncfs_parent_dir_dup(dst);
+        parent_src = syncfs_parent_dir_dup(src);
+        if (parent_dst == NULL || parent_src == NULL) {
+            free(parent_dst);
+            free(parent_src);
             return syncfs_mk_errno(ENOMEM, dst_obj);
         }
-        int rc = syncfs_sync_dir_cstr(parent, mode);
+    }
+
+    if (rename(src, dst) != 0) {
         int saved = errno;
-        free(parent);
+        free(parent_dst);
+        free(parent_src);
+        return syncfs_mk_errno(saved, dst_obj);
+    }
+
+    if (mode != SYNCFS_MODE_NONE) {
+        int rc = syncfs_sync_dir_cstr(parent_dst, mode);
+        int saved = errno;
+        if (rc == 0 && strcmp(parent_src, parent_dst) != 0) {
+            /* Cross-directory rename: also sync src's parent so removal of src is durable. */
+            rc = syncfs_sync_dir_cstr(parent_src, mode);
+            saved = errno;
+        }
+        free(parent_dst);
+        free(parent_src);
         if (rc != 0) {
             return syncfs_mk_errno(saved, dst_obj);
         }
@@ -759,7 +781,7 @@ LEAN_EXPORT lean_obj_res syncfs_atomic_rename(
 /*
  * Shared implementation for atomicWriteFile (is_vectored = false) and
  * atomicWriteFilev (is_vectored = true):
- *   1. Create unique temp file in same parent directory (O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC, 0644)
+ *   1. Create unique temp file in same parent directory (O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC, file_mode)
  *   2. Write all bytes (writeAll / writevAll)
  *   3. syncAll on temp fd
  *   4. close temp fd (checking return value)
@@ -770,14 +792,19 @@ LEAN_EXPORT lean_obj_res syncfs_atomic_rename(
  * while preserving the original errno.
  */
 static lean_obj_res syncfs_atomic_write_impl(
-    b_lean_obj_arg path_obj, b_lean_obj_arg payload, uint8_t mode, bool is_vectored
+    b_lean_obj_arg path_obj, b_lean_obj_arg payload,
+    uint8_t mode, uint32_t file_mode, bool is_vectored
 ) {
     const char * target = NULL;
     if (!syncfs_validate_path(path_obj, &target)) {
         return syncfs_mk_errno(EINVAL, path_obj);
     }
-    if (target[0] == '\0') {
+    size_t target_len = strlen(target);
+    if (target_len == 0) {
         return syncfs_mk_errno(ENOENT, path_obj);
+    }
+    if (target[target_len - 1] == '/') {
+        return syncfs_mk_errno(EISDIR, path_obj);
     }
     if (mode != SYNCFS_MODE_FULL && mode != SYNCFS_MODE_BARRIER && mode != SYNCFS_MODE_NONE) {
         return syncfs_mk_errno(EINVAL, path_obj);
@@ -816,7 +843,7 @@ static lean_obj_res syncfs_atomic_write_impl(
             return syncfs_mk_errno(saved_errno, path_obj);
         }
 
-        fd = syncfs_open_retry(tmp_path, O_CREAT | O_EXCL | O_WRONLY, 0644);
+        fd = syncfs_open_retry(tmp_path, O_CREAT | O_EXCL | O_WRONLY, (mode_t)file_mode);
         if (fd >= 0) {
             break;
         }
@@ -891,13 +918,13 @@ cleanup_unlink:
 }
 
 LEAN_EXPORT lean_obj_res syncfs_atomic_write_file(
-    b_lean_obj_arg path_obj, b_lean_obj_arg data, uint8_t mode
+    b_lean_obj_arg path_obj, b_lean_obj_arg data, uint8_t mode, uint32_t file_mode
 ) {
-    return syncfs_atomic_write_impl(path_obj, data, mode, false);
+    return syncfs_atomic_write_impl(path_obj, data, mode, file_mode, false);
 }
 
 LEAN_EXPORT lean_obj_res syncfs_atomic_write_filev(
-    b_lean_obj_arg path_obj, b_lean_obj_arg chunks, uint8_t mode
+    b_lean_obj_arg path_obj, b_lean_obj_arg chunks, uint8_t mode, uint32_t file_mode
 ) {
-    return syncfs_atomic_write_impl(path_obj, chunks, mode, true);
+    return syncfs_atomic_write_impl(path_obj, chunks, mode, file_mode, true);
 }
